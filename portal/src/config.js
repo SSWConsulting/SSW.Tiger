@@ -39,10 +39,21 @@ export function normalizedEmail(value) {
   return value.toLowerCase();
 }
 
-export function isEmployee(claims) {
+// SSW offices sign in with their own mail domain (Australia: ssw.com.au, France: ssw.fr).
+// Matched exactly: subdomains and lookalike suffixes are not staff.
+export const DEFAULT_STAFF_EMAIL_DOMAINS = ['ssw.com.au', 'ssw.fr'];
+
+export function staffEmailDomains(value = process.env.PORTAL_STAFF_EMAIL_DOMAINS) {
+  const domains = (value || '').split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+  return new Set(domains.length ? domains : DEFAULT_STAFF_EMAIL_DOMAINS);
+}
+
+const STAFF_EMAIL_DOMAINS = staffEmailDomains();
+
+export function isEmployee(claims, domains = STAFF_EMAIL_DOMAINS) {
   const email = normalizedEmail(claims?.email);
   return typeof claims?.sub === 'string' && claims.sub.length > 0 && claims.sub.length <= 256
-    && claims.email_verified === true && email?.split('@')[1] === 'ssw.com.au';
+    && claims.email_verified === true && domains.has(email?.split('@')[1]);
 }
 
 export function safeReturnTo(value) {

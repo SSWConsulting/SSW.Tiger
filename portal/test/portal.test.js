@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
-import { loadConfig, isEmployee, safeReturnTo, reportName } from '../src/config.js';
+import { loadConfig, isEmployee, staffEmailDomains, safeReturnTo, reportName } from '../src/config.js';
 import { createHandler } from '../src/app.js';
 import { SessionStore } from '../src/storage.js';
 import { UserStore } from '../src/users.js';
@@ -18,16 +18,23 @@ test('configuration and employee qualification require private storage and a ver
   assert.throws(() => loadConfig({ ...env, DASHBOARD_CONTAINER: '$web' }), /private/);
   assert.throws(() => loadConfig({ ...env, PORTAL_ORIGIN: 'https://portal.test/path' }), /origin/);
   assert.throws(() => loadConfig({ ...env, COSMOS_ENDPOINT: 'http://cosmos.test' }), /HTTPS/);
-  for (const email of ['staff@ssw.com.au', 'STAFF@SSW.COM.AU']) {
+  for (const email of ['staff@ssw.com.au', 'STAFF@SSW.COM.AU', 'staff@ssw.fr', 'Staff@SSW.FR']) {
     assert.equal(isEmployee({ sub: 'staff', email, email_verified: true }), true);
   }
-  for (const email of ['staff@ssw.com.au.evil.test', 'staff@sub.ssw.com.au', 'staff@ssw.com.au ', 'staff@other.test']) {
+  for (const email of ['staff@ssw.com.au.evil.test', 'staff@sub.ssw.com.au', 'staff@ssw.com.au ', 'staff@other.test',
+    'staff@ssw.fr.evil.test', 'staff@sub.ssw.fr', 'staff@ssw.com', 'staff@ssw.au']) {
     assert.equal(isEmployee({ sub: 'staff', email, email_verified: true }), false);
   }
   for (const email_verified of [false, undefined, 'true', 1]) {
     assert.equal(isEmployee({ sub: 'employee-1', email: 'staff@ssw.com.au', email_verified }), false);
   }
   assert.equal(isEmployee({ email: 'staff@ssw.com.au', email_verified: true }), false);
+  assert.deepEqual([...staffEmailDomains(undefined)], ['ssw.com.au', 'ssw.fr']);
+  assert.deepEqual([...staffEmailDomains(' ')], ['ssw.com.au', 'ssw.fr']);
+  const custom = staffEmailDomains(' SSW.COM.AU , ssw.de ');
+  assert.deepEqual([...custom], ['ssw.com.au', 'ssw.de']);
+  assert.equal(isEmployee({ sub: 'staff', email: 'staff@ssw.de', email_verified: true }, custom), true);
+  assert.equal(isEmployee({ sub: 'staff', email: 'staff@ssw.fr', email_verified: true }, custom), false);
 });
 
 test('return URLs and blob paths reject external redirects and encoded separators', () => {
