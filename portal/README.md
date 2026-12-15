@@ -19,7 +19,7 @@ Only `/_next/static/` build assets are public after host validation. Page props 
 
 Sign-in uses IdentityServer Authorization Code with PKCE S256. The Portal is a public OIDC client and requires no client secret. It requests `openid profile email offline_access ssw-tiger-api`; the API audience is `tiger`.
 
-Admission requires a signed `email_verified=true` claim and an exact `ssw.com.au` email domain. Within the same issuer, login identities with the same verified email map to one internal TIGER user. TIGER owns roles and activation status; token role claims do not grant permissions. Every protected request checks the current Cosmos account and mailbox block status. All active eligible staff see the same reports; there is no per-meeting ACL or administrator UI.
+Admission requires a signed `email_verified=true` claim and an email domain that exactly matches an SSW office domain (`ssw.com.au`, `ssw.fr`; override with comma-separated `PORTAL_STAFF_EMAIL_DOMAINS`). Within the same issuer, login identities with the same verified email map to one internal TIGER user. TIGER owns roles and activation status; token role claims do not grant permissions. Every protected request checks the current Cosmos account and mailbox block status. All active eligible staff see the same reports; there is no per-meeting ACL or administrator UI.
 
 Users and identity mappings are stored in Cosmos `tiger/users`, partitioned by `/id`. Access and refresh tokens remain in private server-side session storage. The browser receives a Secure, HttpOnly cookie. Sessions have a fixed 30-day maximum; refresh does not extend it. Logout removes the local session and attempts refresh-token revocation.
 
