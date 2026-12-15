@@ -1,0 +1,102 @@
+name: Deploy Portal
+
+# Manual release of the TIGER Portal (portal/) to App Service, wrapping scripts/portal-release.mjs:
+# test -> preflight -> package -> async zip deploy -> revision + auth smoke checks.
+#
+#   test    -> app-tiger-portal-test     https://portal-test.sswtiger.com  (IdentityServer staging)
+#   staging -> app-tiger-portal-staging  https://portal.sswtiger.com       (identity.ssw.com.au, production users)
+#
+# Required repository variables: PORTAL_RESOURCE_GROUP_TEST, PORTAL_RESOURCE_GROUP_STAGING.
+# Optional: PORTAL_SHARED_PLAN_RESOURCE_GROUP (when plan-tiger-portal-test lives in another resource group).
+# Uses the same AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID OIDC secrets as the Function deploy;
+# that identity needs Website Contributor (or equivalent) on both Portal apps.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Portal environment
+        type: choice
+        options: [test, staging]
+        default: test
+
+concurrency:
+  group: deploy-portal-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TARGET: ${{ inputs.target }}
+      OPERATION: deploy
+      REVISION: ${{ github.sha }}
+      PORTAL_APP_NAME: app-tiger-portal-${{ inputs.target }}
+      PORTAL_ORIGIN: ${{ inputs.target == 'staging' && 'https://portal.sswtiger.com' || 'https://portal-test.sswtiger.com' }}
+      OIDC_ISSUER: ${{ inputs.target == 'staging' && 'https://identity.ssw.com.au' || 'https://app-ssw-ident-staging-api.azurewebsites.net' }}
+      PORTAL_RESOURCE_GROUP: ${{ inputs.target == 'staging' && vars.PORTAL_RESOURCE_GROUP_STAGING || vars.PORTAL_RESOURCE_GROUP_TEST }}
+      PORTAL_SHARED_PLAN_RESOURCE_GROUP: ${{ vars.PORTAL_SHARED_PLAN_RESOURCE_GROUP }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+    steps:
+      - name: Only release production from master
+        if: inputs.target == 'staging' && github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::The staging target serves portal.sswtiger.com; run it from master (got ${GITHUB_REF})."
+          exit 1
+
+      - name: Check configuration
+        run: |
+          if [ -z "$PORTAL_RESOURCE_GROUP" ]; then
+            echo "::error::Set the PORTAL_RESOURCE_GROUP_${TARGET^^} repository variable."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: portal/package-lock.json
+
+      - name: Install Portal dependencies
+        run: npm ci --prefix portal
+
+      - name: Test Portal and release scripts
+        run: |
+          npm test --prefix portal
+          node --test scripts/portal-release.test.mjs
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Preflight target app
+        run: |
+          dir="$RUNNER_TEMP/preflight"
+          mkdir -p "$dir"
+          scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$PORTAL_RESOURCE_GROUP" --name "$PORTAL_APP_NAME")
+          az webapp show "${scope[@]}" -o json > "$dir/portal-app.json"
+          az webapp config show "${scope[@]}" -o json > "$dir/portal-runtime.json"
+          # App settings stay on disk for validation only; the script reports setting names, never values.
+          az webapp config appsettings list "${scope[@]}" -o json > "$dir/portal-settings.json"
+          node scripts/portal-release.mjs preflight "$dir"
+          rm -rf "$dir"
+
+      - name: Package Portal source
+        run: |
+          node scripts/portal-release.mjs package "$RUNNER_TEMP/portal-src"
+          (cd "$RUNNER_TEMP/portal-src" && zip -qr "$RUNNER_TEMP/portal.zip" .)
+
+      - name: Deploy and verify
+        run: node scripts/portal-release.mjs deploy "$RUNNER_TEMP/portal.zip"
