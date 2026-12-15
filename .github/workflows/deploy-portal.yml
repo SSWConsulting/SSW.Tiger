@@ -6,8 +6,9 @@ name: Deploy Portal
 #   test    -> app-tiger-portal-test     https://portal-test.sswtiger.com  (IdentityServer staging)
 #   staging -> app-tiger-portal-staging  https://portal.sswtiger.com       (identity.ssw.com.au, production users)
 #
-# Required repository variables: PORTAL_RESOURCE_GROUP_TEST, PORTAL_RESOURCE_GROUP_STAGING.
-# Optional: PORTAL_SHARED_PLAN_RESOURCE_GROUP (when plan-tiger-portal-test lives in another resource group).
+# Both Portal apps live in the resource group the infra/*.bicepparam files deploy to. Optional repository
+# variables override it: PORTAL_RESOURCE_GROUP_TEST, PORTAL_RESOURCE_GROUP_STAGING and
+# PORTAL_SHARED_PLAN_RESOURCE_GROUP (when plan-tiger-portal-test lives in another resource group).
 # Uses the same AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID OIDC secrets as the Function deploy;
 # that identity needs Website Contributor (or equivalent) on both Portal apps.
 
@@ -38,7 +39,7 @@ jobs:
       PORTAL_APP_NAME: app-tiger-portal-${{ inputs.target }}
       PORTAL_ORIGIN: ${{ inputs.target == 'staging' && 'https://portal.sswtiger.com' || 'https://portal-test.sswtiger.com' }}
       OIDC_ISSUER: ${{ inputs.target == 'staging' && 'https://identity.ssw.com.au' || 'https://app-ssw-ident-staging-api.azurewebsites.net' }}
-      PORTAL_RESOURCE_GROUP: ${{ inputs.target == 'staging' && vars.PORTAL_RESOURCE_GROUP_STAGING || vars.PORTAL_RESOURCE_GROUP_TEST }}
+      PORTAL_RESOURCE_GROUP: ${{ (inputs.target == 'staging' && vars.PORTAL_RESOURCE_GROUP_STAGING) || (inputs.target == 'test' && vars.PORTAL_RESOURCE_GROUP_TEST) || 'SSW.Transcript-Intelligence-Group-Event-Reasoning.Dev' }}
       PORTAL_SHARED_PLAN_RESOURCE_GROUP: ${{ vars.PORTAL_SHARED_PLAN_RESOURCE_GROUP }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
@@ -48,13 +49,6 @@ jobs:
         run: |
           echo "::error::The staging target serves portal.sswtiger.com; run it from master (got ${GITHUB_REF})."
           exit 1
-
-      - name: Check configuration
-        run: |
-          if [ -z "$PORTAL_RESOURCE_GROUP" ]; then
-            echo "::error::Set the PORTAL_RESOURCE_GROUP_${TARGET^^} repository variable."
-            exit 1
-          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
