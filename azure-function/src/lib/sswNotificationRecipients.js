@@ -1,0 +1,63 @@
+const SSW_TENANT_ID = "ac2f7c34-b935-48e9-abdc-11e5d4fcb2b0";
+const SSW_EMAIL_DOMAINS = new Set(["ssw.com.au", "ssw.fr"]);
+const DIRECTORY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function hasSswEmail(address) {
+  if (typeof address !== "string") return false;
+  const [local, domain, ...extra] = address.trim().toLowerCase().split("@");
+  return Boolean(local && extra.length === 0 && SSW_EMAIL_DOMAINS.has(domain));
+}
+
+async function isSswAccount(token, userId) {
+  const response = await fetch(
+    `https://graph.microsoft.com/v1.0/users/${userId}?$select=id,userType,accountEnabled,mail,userPrincipalName`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5000),
+    },
+  );
+  if (response.status === 404) return false;
+  if (!response.ok) {
+    throw new Error(`SSW recipient lookup failed: Graph HTTP ${response.status}`);
+  }
+  const user = await response.json();
+  return (
+    user.id?.toLowerCase() === userId &&
+    user.userType === "Member" &&
+    user.accountEnabled === true &&
+    (hasSswEmail(user.mail) || hasSswEmail(user.userPrincipalName))
+  );
+}
+
+async function filterSswNotificationRecipients(participants, getToken) {
+  const candidates = new Map();
+  for (const participant of participants) {
+    if (
+      typeof participant?.userId !== "string" ||
+      !DIRECTORY_ID.test(participant.userId) ||
+      participant.userIdentityType === "anonymousGuest"
+    ) {
+      continue;
+    }
+    candidates.set(participant.userId.toLowerCase(), participant);
+  }
+  if (candidates.size === 0) return [];
+  if (process.env.GRAPH_TENANT_ID?.toLowerCase() !== SSW_TENANT_ID) {
+    throw new Error("SSW recipient lookup requires the SSW Graph tenant");
+  }
+
+  const token = await getToken();
+  const ids = [...candidates.keys()];
+  const recipients = [];
+  // 限制并发。目录查询异常时，整条通知交由调用方处理。
+  for (let offset = 0; offset < ids.length; offset += 8) {
+    const batch = ids.slice(offset, offset + 8);
+    const verified = await Promise.all(batch.map((id) => isSswAccount(token, id)));
+    for (const [index, id] of batch.entries()) {
+      if (verified[index]) recipients.push(candidates.get(id));
+    }
+  }
+  return recipients;
+}
+
+module.exports = { filterSswNotificationRecipients, SSW_TENANT_ID };

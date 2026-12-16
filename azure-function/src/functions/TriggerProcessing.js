@@ -1,5 +1,5 @@
 const { app, output } = require("@azure/functions");
-const { buildMeetingFilterUrl } = require("../services/graphMeetingUrl");
+const { meetingIdFromJoinUrl, latestOccurrenceTranscripts } = require("./meetingId");
 
 /**
  * Manual trigger for transcript processing.
@@ -8,7 +8,7 @@ const { buildMeetingFilterUrl } = require("../services/graphMeetingUrl");
  * discovers available transcripts, and queues them for processing.
  *
  * This bypasses the automatic subject filter (e.g. "sprint" keyword)
- * but still respects external participant checks.
+ * and retains external participant checks for legacy public dashboards.
  *
  * GET is non-destructive (shows a confirmation page). Only POST enqueues.
  * Teams link previews, Defender Safe Links, and other URL scanners issue GETs,
@@ -16,13 +16,29 @@ const { buildMeetingFilterUrl } = require("../services/graphMeetingUrl");
  *
  * Usage:
  *   POST /api/TriggerProcessing
- *   Body: { "joinUrl": "https://teams.microsoft.com/l/meetup-join/..." }
- *   (or POST with the same ?joinUrl=... query string)
+ *   Body: { "joinUrl": "https://teams.microsoft.com/l/meetup-join/...", "transcriptId": "...", "subject": "..." }
+ *   (or POST with the same ?joinUrl=...&transcriptId=...&subject=... query string)
+ *
+ *   transcriptId is optional. The "skipped" card passes the transcript it is
+ *   about, so each card processes only its own transcript. Without it, every
+ *   transcript from the meeting's latest occurrence is queued.
+ *
+ *   subject is optional. Graph leaves out the subject of a meeting whose
+ *   organizer is disabled, which would file it under "general". The processor
+ *   uses this subject when Graph's is missing; Graph's still wins when present.
  *
  *   GET /api/TriggerProcessing?joinUrl=... renders a confirmation page.
  */
 
 const LOG_PREFIX = "[TIGER]";
+
+// Longer than any real meeting title. It ends up in the job env, dashboard and cards.
+const MAX_SUBJECT_LENGTH = 255;
+
+/** A caller-supplied subject, trimmed and capped, or "" to ignore it. */
+function cleanSubject(value) {
+  return typeof value === "string" ? value.trim().slice(0, MAX_SUBJECT_LENGTH).trim() : "";
+}
 
 const TIGER_LOGO_URL =
   process.env.TIGER_LOGO_URL ||
@@ -42,7 +58,7 @@ function generateHtmlResponse(success, message, details = {}) {
 
   const detailsHtml = details.subject
     ? `<div class="details">
-        <p><strong>Meeting:</strong> ${details.subject}</p>
+        <p><strong>Meeting:</strong> ${escapeHtml(details.subject)}</p>
         ${details.transcriptCreated ? `<p><strong>Transcript:</strong> ${new Date(details.transcriptCreated).toLocaleString()}</p>` : ""}
       </div>`
     : "";
@@ -96,7 +112,7 @@ function generateHtmlResponse(success, message, details = {}) {
   <div class="card">
     ${iconHtml}
     <div class="title">${title}</div>
-    <div class="message">${message}</div>
+    <div class="message">${escapeHtml(message)}</div>
     ${detailsHtml}
     <div class="close-hint">You can close this window now.</div>
   </div>
@@ -232,22 +248,6 @@ const queueOutput = output.storageQueue({
   connection: "AzureWebJobsStorage",
 });
 
-// Teams hosts, matched EXACTLY (or as a real subdomain). A substring test would
-// accept "teams.microsoft.com.attacker.com" and let an arbitrary URL through into
-// the pipeline, where it becomes a Graph filter value.
-//
-// ⚠️ DUPLICATED — this app, functions-portal and processor are separate deploy units,
-// so this cannot be a shared module today. Identical copies live in
-// functions-portal/src/services/meetingLinkValidation.js and
-// processor/downloadFromMeetingLink.js. Change one, change all three.
-const TEAMS_HOSTS = ["teams.microsoft.com", "teams.live.com"];
-function isTeamsHost(hostname) {
-  // The URL parser lowercases the host but keeps a fully-qualified trailing dot,
-  // and "teams.microsoft.com." resolves to the same place — strip it before matching.
-  const host = String(hostname || "").replace(/\.$/, "");
-  return TEAMS_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
-}
-
 /**
  * Parse a Teams meeting join URL to extract the organizer's user ID.
  *
@@ -262,7 +262,10 @@ function parseJoinUrl(joinUrl) {
     const url = new URL(joinUrl);
 
     // Validate it's a Teams meeting URL
-    if (!isTeamsHost(url.hostname)) {
+    if (
+      !url.hostname.includes("teams.microsoft.com") &&
+      !url.hostname.includes("teams.live.com")
+    ) {
       return { error: "Not a valid Teams meeting URL" };
     }
 
@@ -327,12 +330,22 @@ async function getGraphToken() {
  * GET /users/{userId}/onlineMeetings?$filter=JoinWebUrl eq '{joinUrl}'
  */
 async function findMeetingByJoinUrl(token, userId, joinUrl) {
-  const graphUrl = buildMeetingFilterUrl(userId, joinUrl);
+  // The JoinWebUrl filter requires the exact URL as stored by Graph.
+  // We need to escape single quotes in the URL for the OData filter.
+  const escapedUrl = joinUrl.replace(/'/g, "''");
+  const graphUrl = `https://graph.microsoft.com/v1.0/users/${userId}/onlineMeetings?$filter=JoinWebUrl eq '${escapedUrl}'`;
 
   const response = await fetch(graphUrl, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
   });
+
+  if (response.status === 404) {
+    // Graph answers the JoinWebUrl filter with 404 ("3004: Meeting properties
+    // are not found") once the organizer is disabled, even though the meeting
+    // is still served by ID. Callers fall back to findMeetingById.
+    return null;
+  }
 
   if (!response.ok) {
     const errorText = await response.text();
@@ -347,6 +360,30 @@ async function findMeetingByJoinUrl(token, userId, joinUrl) {
   }
 
   return meetings[0];
+}
+
+/**
+ * Get a meeting by the ID built from its join URL. Works for departed
+ * (disabled) organizers, where the JoinWebUrl filter does not.
+ * GET /users/{userId}/onlineMeetings/{meetingId}
+ */
+async function findMeetingById(token, userId, joinUrl) {
+  const meetingId = meetingIdFromJoinUrl(joinUrl, userId);
+  if (!meetingId) return null;
+
+  const graphUrl = `https://graph.microsoft.com/v1.0/users/${userId}/onlineMeetings/${meetingId}`;
+  const response = await fetch(graphUrl, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to get meeting by ID: ${response.status} - ${errorText}`);
+  }
+
+  return response.json();
 }
 
 /**
@@ -377,15 +414,20 @@ app.http("TriggerProcessing", {
   handler: async (request, context) => {
     // Extract joinUrl from query string (GET/POST) or POST body
     let joinUrl = request.query.get("joinUrl");
+    let transcriptId = request.query.get("transcriptId");
+    let manualSubject = request.query.get("subject");
 
     if (!joinUrl && request.method === "POST") {
       try {
         const body = await request.json();
         joinUrl = body.joinUrl;
+        transcriptId = transcriptId || body.transcriptId;
+        manualSubject = manualSubject || body.subject;
       } catch {
         // Body might not be JSON
       }
     }
+    manualSubject = cleanSubject(manualSubject);
 
     if (!joinUrl) {
       return createResponse(
@@ -411,6 +453,7 @@ app.http("TriggerProcessing", {
     structuredLog(context, "info", "Manual trigger requested", {
       ...getRequestDiagnostics(request),
       joinUrl: joinUrl.substring(0, 80) + "...",
+      manualSubject: manualSubject || null,
     });
 
     // Step 1: Parse the join URL to extract organizer user ID
@@ -432,7 +475,15 @@ app.http("TriggerProcessing", {
       const token = await getGraphToken();
 
       // Step 3: Find the meeting by join URL
-      const meeting = await findMeetingByJoinUrl(token, userId, joinUrl);
+      let meeting = await findMeetingByJoinUrl(token, userId, joinUrl);
+      if (!meeting) {
+        meeting = await findMeetingById(token, userId, joinUrl);
+        if (meeting) {
+          structuredLog(context, "info", "Found meeting by ID after JoinWebUrl lookup missed (organizer likely disabled)", {
+            userId,
+          });
+        }
+      }
       if (!meeting) {
         structuredLog(context, "warn", "No meeting found for join URL", {
           userId,
@@ -446,10 +497,13 @@ app.http("TriggerProcessing", {
       }
 
       const meetingId = meeting.id;
-      const subject = meeting.subject || "(no subject)";
+      // What the processor will use: Graph's subject wins, then the manual one.
+      // Without either it falls back to an earlier run in Cosmos, which isn't known here.
+      const subject = meeting.subject || manualSubject || "(no subject)";
       structuredLog(context, "info", "Found meeting", {
         meetingId,
         subject,
+        graphSubject: !!meeting.subject,
       });
 
       // Step 4: List transcripts for this meeting
@@ -468,39 +522,57 @@ app.http("TriggerProcessing", {
         );
       }
 
-      // Step 5: Queue the latest transcript for processing
-      // Sort by createdDateTime descending and take the latest
-      transcripts.sort(
-        (a, b) =>
-          new Date(b.createdDateTime) - new Date(a.createdDateTime),
-      );
-      const latestTranscript = transcripts[0];
-      const transcriptId = latestTranscript.id;
+      // Step 5: Queue the requested transcript, or every transcript from the
+      // latest occurrence. Stopping and restarting transcription mid-meeting
+      // produces several, and the webhook path processes each one, so the
+      // manual path should too.
+      const occurrence = transcriptId
+        ? transcripts.filter((t) => t.id === transcriptId)
+        : latestOccurrenceTranscripts(transcripts);
+      if (occurrence.length === 0) {
+        structuredLog(context, "warn", "Requested transcript not found for meeting", {
+          meetingId,
+          transcriptId,
+        });
+        return createResponse(
+          request,
+          false,
+          `That transcript is no longer available for meeting "${subject}".`,
+          404,
+          { subject },
+        );
+      }
+      const latestTranscript = occurrence[occurrence.length - 1];
 
-      structuredLog(context, "info", "Queuing transcript for processing", {
+      structuredLog(context, "info", "Queuing transcripts for processing", {
         userId,
         meetingId,
-        transcriptId,
+        transcriptIds: occurrence.map((t) => t.id),
         subject,
         transcriptCount: transcripts.length,
         createdDateTime: latestTranscript.createdDateTime,
       });
 
-      const queueMessage = {
-        userId,
-        meetingId,
-        transcriptId,
-        skipSubjectFilter: true,
-        manualTrigger: true,
-        timestamp: new Date().toISOString(),
-      };
+      const timestamp = new Date().toISOString();
+      context.extraOutputs.set(
+        queueOutput,
+        occurrence.map((transcript) => ({
+          userId,
+          meetingId,
+          transcriptId: transcript.id,
+          skipSubjectFilter: true,
+          manualTrigger: true,
+          ...(manualSubject ? { subject: manualSubject } : {}),
+          timestamp,
+        })),
+      );
 
-      context.extraOutputs.set(queueOutput, [queueMessage]);
-
+      const queuedText =
+        occurrence.length === 1 ? "Processing has been queued" : `Processing of ${occurrence.length} transcripts has been queued`;
       return createResponse(
         request,
         true,
-        `Processing has been queued for "${subject}". You'll receive a Teams notification when the dashboard is ready.`,
+        `${queuedText} for "${subject}". You'll receive a Teams notification when the dashboard is ready.`,
         202,
         { subject, transcriptCreated: latestTranscript.createdDateTime },
       );

@@ -1,5 +1,5 @@
-const fs = require("node:fs").promises;
-const path = require("node:path");
+const fs = require("fs").promises;
+const path = require("path");
 const { log } = require("../lib/logger");
 const {
   fetchSswProfileSlugs,
@@ -7,7 +7,7 @@ const {
 } = require("../lib/sswPeopleResolver");
 
 /**
- * Validate transcript filename matches YYYY-MM-DD-HHmmss[-request].vtt pattern.
+ * 上传文件带请求后缀，避免同秒生成的报告使用同一个路径。
  * @returns {{ meetingId: string, meetingDate: string, meetingTime: string }}
  */
 function validateTranscriptFilename(transcriptPath) {
@@ -20,7 +20,7 @@ function validateTranscriptFilename(transcriptPath) {
     throw new Error(
       `Invalid transcript filename: ${path.basename(transcriptPath)}\n` +
         "Transcript files must be named: YYYY-MM-DD-HHmmss[-request].vtt\n" +
-        "Example: 2026-01-22-094557-a1b2c3d4.vtt",
+        "Example: 2026-01-22-094557.vtt",
     );
   }
 

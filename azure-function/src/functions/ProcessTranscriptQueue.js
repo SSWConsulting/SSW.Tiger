@@ -1,12 +1,8 @@
 const { app } = require("@azure/functions");
 const { DefaultAzureCredential } = require("@azure/identity");
 const { ContainerAppsAPIClient } = require("@azure/arm-appcontainers");
-const crypto = require("node:crypto");
-const {
-  normalizeQueueMessage,
-  buildDedupKey,
-  buildJobEnvironment,
-} = require("../services/queueMessage");
+const crypto = require("crypto");
+const { buildJobEnv } = require("./jobEnv");
 
 /**
  * Processes transcript notifications from the queue.
@@ -52,18 +48,22 @@ let azureCredential = null;
 const processedCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
-// Accept a pre-computed dedup key (buildDedupKey handles graph/upload/meetingLink/
-// restart/manual), so this works for every message type — unlike the old
-// meetingId/transcriptId-only helpers this replaced.
-function isRecentlyProcessed(key) {
-  const at = processedCache.get(key);
-  return Boolean(at) && Date.now() - at < CACHE_TTL_MS;
+function isDuplicate(meetingId, transcriptId) {
+  const key = `${meetingId}-${transcriptId}`;
+  const cachedTime = processedCache.get(key);
+
+  if (cachedTime && Date.now() - cachedTime < CACHE_TTL_MS) {
+    return true;
+  }
+
+  return false;
 }
 
-function markProcessed(key) {
+function markAsProcessed(meetingId, transcriptId) {
+  const key = `${meetingId}-${transcriptId}`;
   processedCache.set(key, Date.now());
 
-  // Cleanup old entries to prevent unbounded growth (per-instance cache).
+  // Cleanup old entries to prevent memory leak
   if (processedCache.size > 1000) {
     const now = Date.now();
     for (const [k, v] of processedCache) {
@@ -72,6 +72,11 @@ function markProcessed(key) {
       }
     }
   }
+}
+
+function removeFromCache(meetingId, transcriptId) {
+  const key = `${meetingId}-${transcriptId}`;
+  processedCache.delete(key);
 }
 
 /**
@@ -147,6 +152,7 @@ function createRestartSignature({
   meetingId,
   transcriptId,
   expiresAt,
+  subject,
 }) {
   const secret = getRestartTokenSecret();
   if (!secret) {
@@ -158,9 +164,15 @@ function createRestartSignature({
   return crypto
     .createHmac("sha256", secret)
     .update(
-      [executionId, userId, meetingId, transcriptId, String(expiresAt)].join(
-        "|",
-      ),
+      [
+        executionId,
+        userId,
+        meetingId,
+        transcriptId,
+        String(expiresAt),
+        // Only when set, so links signed before subjects existed stay valid
+        ...(subject ? [subject] : []),
+      ].join("|"),
     )
     .digest("hex");
 }
@@ -194,24 +206,40 @@ app.storageQueue("ProcessTranscriptQueue", {
   queueName: "transcript-notifications",
   connection: "AzureWebJobsStorage",
   handler: async (message, context) => {
+    // Parse message (handle both string and object)
     let data;
-    try {
-      data = normalizeQueueMessage(message);
-    } catch (error) {
-      structuredLog(context, "error", "Invalid queue message", { error: error.message });
-      throw error;
+    if (typeof message === "string") {
+      try {
+        data = JSON.parse(message);
+      } catch {
+        structuredLog(context, "error", "Invalid JSON in queue message");
+        throw new Error("Invalid JSON in queue message");
+      }
+    } else {
+      data = message;
     }
-    const { meetingId, transcriptId, manualTrigger, restartTrigger, restartedFromExecutionId } = data;
-    // meetingId/transcriptId only exist on the Graph path; omit them for portal
-    // submissions instead of logging a pair of undefineds on every message.
-    structuredLog(context, "info", "Processing queue message", {
-      sourceType: data.sourceType,
-      ...(data.requestId ? { requestId: data.requestId } : { meetingId, transcriptId }),
-      // Portal submissions only. A meeting-link request can pull a transcript for a
-      // meeting the submitter merely knows the ID of, so "who asked for this" has to
-      // be answerable from the logs alone. Audit label — never an authorization input.
-      ...(data.actor ? { submittedBy: data.actor.email || data.actor.subject } : {}),
-    });
+
+    const upload = data?.sourceType === "uploadedTranscript" ? data : null;
+    const { userId, meetingId, transcriptId, skipSubjectFilter, subject, manualTrigger, restartTrigger, restartId, restartedFromExecutionId } = data || {};
+
+    if (upload) {
+      const { source, project, requestId } = upload;
+      if (upload.schemaVersion !== 2 || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(requestId || "") ||
+          !process.env.TRANSCRIPT_STORAGE_ACCOUNT || source?.storageAccount !== process.env.TRANSCRIPT_STORAGE_ACCOUNT ||
+          source.containerName !== "transcript-submissions" || !/^\d{4}-\d{2}-\d{2}-\d{6}(?:-[a-f0-9]{8})?\.vtt$/.test(source.fileName || "") ||
+          source.blobName !== `submissions/${requestId}/${source.fileName}` ||
+          typeof project?.slug !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(project.slug) ||
+          typeof project.displayName !== "string" || !project.displayName.trim() || project.displayName.length > 100) {
+        throw new Error("Invalid uploaded transcript queue message");
+      }
+      if (!process.env.DASHBOARD_CONTAINER || process.env.DASHBOARD_CONTAINER === "$web") {
+        throw new Error("Uploading transcripts requires a private dashboard container");
+      }
+      structuredLog(context, "info", "Processing uploaded transcript", { requestId, submittedBy: upload.actor?.subject });
+    } else if (!userId || !meetingId || !transcriptId) {
+      structuredLog(context, "error", "Missing IDs in queue message", { userId, meetingId, transcriptId });
+      throw new Error("Missing required IDs in queue message");
+    }
 
     if (manualTrigger) {
       structuredLog(context, "info", "Manual trigger - subject filter will be skipped", { meetingId });
@@ -232,8 +260,17 @@ app.storageQueue("ProcessTranscriptQueue", {
     //   Queue redelivery of the same message; multiple legitimate restart
     //   clicks each get their own restartId. RestartProcessing blocks rapid
     //   user double-clicks before enqueueing.
-    const dedupKey = buildDedupKey(data);
-    if (isRecentlyProcessed(dedupKey)) {
+    let dedupKey;
+    if (upload) {
+      dedupKey = `upload-${upload.requestId}`;
+    } else if (restartTrigger) {
+      dedupKey = `restart-${restartId || `${meetingId}-${transcriptId}-${Date.now()}`}`;
+    } else if (manualTrigger) {
+      dedupKey = `manual-${meetingId}-${transcriptId}`;
+    } else {
+      dedupKey = `${meetingId}-${transcriptId}`;
+    }
+    if (processedCache.has(dedupKey) && Date.now() - processedCache.get(dedupKey) < CACHE_TTL_MS) {
       structuredLog(context, "info", "SKIP: Duplicate notification", {
         meetingId,
         transcriptId,
@@ -245,10 +282,10 @@ app.storageQueue("ProcessTranscriptQueue", {
 
     // Mark as processed BEFORE triggering to prevent race conditions
     // If two messages arrive simultaneously, only the first will proceed
-    markProcessed(dedupKey);
+    processedCache.set(dedupKey, Date.now());
 
     try {
-      await triggerContainerAppJob(data, context);
+      await triggerContainerAppJob({ userId, meetingId, transcriptId, skipSubjectFilter, subject, upload }, context);
     } catch (err) {
       // Remove from cache on failure to allow retry
       processedCache.delete(dedupKey);
@@ -258,8 +295,7 @@ app.storageQueue("ProcessTranscriptQueue", {
 });
 
 async function triggerContainerAppJob(params, context) {
-  const { userId, meetingId, transcriptId } = params;
-  const isGraph = params.sourceType === "graphTranscript";
+  const { userId, meetingId, transcriptId, skipSubjectFilter, subject, upload } = params;
 
   // Validate all required environment variables
   const subscriptionId = process.env.SUBSCRIPTION_ID;
@@ -276,6 +312,7 @@ async function triggerContainerAppJob(params, context) {
     const hostname = process.env.WEBSITE_HOSTNAME;
     cancelFunctionUrl = `https://${hostname}/api/CancelProcessing`;
   }
+  if (upload) cancelFunctionUrl = "";
 
   const missingEnvVars = [];
   if (!subscriptionId) missingEnvVars.push("SUBSCRIPTION_ID");
@@ -291,26 +328,25 @@ async function triggerContainerAppJob(params, context) {
   }
 
   // Generate a unique execution ID for this job run
-  const executionId = isGraph
-    ? `${meetingId}-${transcriptId}-${Date.now()}`
-    : `${params.requestId}-${Date.now()}`;
-  const restartTokenExpiresAt = isGraph && cancelFunctionUrl
+  const executionId = upload ? `${upload.requestId}-${Date.now()}` : `${meetingId}-${transcriptId}-${Date.now()}`;
+  const restartTokenExpiresAt = cancelFunctionUrl
     ? Date.now() + RESTART_TOKEN_TTL_MS
     : null;
-  const restartToken = isGraph && cancelFunctionUrl
+  const restartToken = cancelFunctionUrl
     ? createRestartSignature({
         executionId,
         userId,
         meetingId,
         transcriptId,
         expiresAt: restartTokenExpiresAt,
+        subject,
       })
     : "";
 
   // Build cancel URL if cancel function is configured
   // Include subscriptionId so cancel can work without in-memory cache (cross-instance)
   // Include userId so cancelled notification can be sent to the organizer
-  const cancelUrl = isGraph && cancelFunctionUrl
+  const cancelUrl = cancelFunctionUrl
     ? appendQueryParams(cancelFunctionUrl, {
         executionId,
         jobName,
@@ -323,7 +359,7 @@ async function triggerContainerAppJob(params, context) {
     : "";
 
   // Build restart URL (same Function host, different endpoint)
-  const restartUrl = isGraph && cancelFunctionUrl
+  const restartUrl = cancelFunctionUrl
     ? appendQueryParams(
         buildSiblingFunctionUrl(cancelFunctionUrl, "RestartProcessing"),
         {
@@ -333,12 +369,14 @@ async function triggerContainerAppJob(params, context) {
           transcriptId,
           expiresAt: String(restartTokenExpiresAt),
           token: restartToken,
+          // A manual subject survives a restart; signed, so the link can't swap it
+          ...(subject ? { subject } : {}),
         },
       )
     : "";
 
   // Build check cancellation URL (same host, different endpoint)
-  const checkCancellationUrl = isGraph && cancelFunctionUrl
+  const checkCancellationUrl = cancelFunctionUrl
     ? appendQueryParams(
         buildSiblingFunctionUrl(cancelFunctionUrl, "CheckCancellation"),
         {
@@ -350,30 +388,30 @@ async function triggerContainerAppJob(params, context) {
   // Use singleton client for better performance
   const client = getContainerAppsClient(subscriptionId);
 
-  structuredLog(context, "info", "Starting Container App Job", {
-    jobName,
-    sourceType: params.sourceType,
-    requestId: params.requestId,
-    submittedBy: params.actor?.email || params.actor?.subject,
-    meetingId,
-    transcriptId,
-  });
+  structuredLog(context, "info", "Starting Container App Job", { jobName, userId, meetingId, transcriptId });
 
   try {
     // beginStart() returns a poller for the LRO (Long Running Operation)
     // We only wait for the job to be accepted/started, not for it to complete
-    // IMPORTANT: Template override REPLACES the env array, so we must include ALL env vars
+    // Template override REPLACES the env array, so buildJobEnv re-declares every
+    // var the processor reads. Add new ones there, not on the job alone.
     const poller = await client.jobs.beginStart(resourceGroup, jobName, {
       template: {
         containers: [
           {
             name: "tiger-processor",
             image: containerImage,
-            env: buildJobEnvironment(params, process.env, {
+            env: buildJobEnv({
+              userId,
+              meetingId,
+              transcriptId,
               executionId,
               cancelUrl,
               checkCancellationUrl,
               restartUrl,
+              skipSubjectFilter,
+              subjectOverride: subject,
+              upload,
             }),
           },
         ],
@@ -388,15 +426,13 @@ async function triggerContainerAppJob(params, context) {
     // This allows the cancel endpoint to find the actual job execution.
     // meetingId/transcriptId enable findActiveExecutionForMeeting() (used by RestartProcessing
     // to detect a job already running for the same meeting).
-    storeExecutionMapping(executionId, {
+    if (!upload) storeExecutionMapping(executionId, {
       executionName,
       jobName,
       resourceGroup,
       subscriptionId,
       meetingId,
       transcriptId,
-      requestId: params.requestId,
-      sourceType: params.sourceType,
       startedAt: Date.now(),
     });
 
@@ -408,8 +444,6 @@ async function triggerContainerAppJob(params, context) {
       userId,
       meetingId,
       transcriptId,
-      requestId: params.requestId,
-      sourceType: params.sourceType,
     });
   } catch (err) {
     structuredLog(context, "error", "Container App Job failed", {
@@ -417,8 +451,6 @@ async function triggerContainerAppJob(params, context) {
       userId,
       meetingId,
       transcriptId,
-      requestId: params.requestId,
-      sourceType: params.sourceType,
       error: err.message,
     });
     throw err; // Re-throw to trigger queue retry

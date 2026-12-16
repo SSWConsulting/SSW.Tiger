@@ -4,11 +4,11 @@
   "description": "Azure Function for T.I.G.E.R. - Receives Graph webhook, triggers Container App Job (Option B)",
   "main": "src/functions/index.js",
   "scripts": {
-    "start": "func start",
-    "test": "node --test src/**/*.test.js"
+    "start": "func start"
   },
   "dependencies": {
     "@azure/arm-appcontainers": "^2.0.0",
+    "@azure/cosmos": "^4.10.1",
     "@azure/functions": "^4.0.0",
     "@azure/identity": "^4.13.0"
   },

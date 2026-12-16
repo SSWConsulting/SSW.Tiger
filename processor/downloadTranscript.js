@@ -23,6 +23,8 @@
  *
  * Optional:
  *   OUTPUT_PATH          - Where to save the file (default: ./dropzone/{filename})
+ *   MEETING_SUBJECT_OVERRIDE - Subject passed to TriggerProcessing, used when
+ *                          Graph returns none (organizer disabled)
  *
  * Output (JSON to stdout):
  *   Success: {"success": true, "transcriptPath": "...", "projectName": "...", "meetingDate": "...", "filename": "..."}
@@ -37,7 +39,10 @@
 const fs = require("fs").promises;
 const path = require("path");
 const { log } = require("../lib/logger");
-const { parseSubject, extractProjectName } = require("./parseSubject");
+const { usesPrivateContainer } = require("../lib/dashboardBlob");
+const { SSW_TENANT_ID } = require("../azure-function/src/lib/sswNotificationRecipients");
+const { sanitizeId } = require("../lib/sanitize");
+const cosmos = require("../lib/cosmosClient");
 
 // Configuration from environment
 const CONFIG = {
@@ -59,8 +64,10 @@ const CONFIG = {
   meetingFilterPattern: process.env.MEETING_FILTER_PATTERN || "sprint",
   // Skip subject filter when manually triggered (set by TriggerProcessing function)
   skipSubjectFilter: process.env.SKIP_SUBJECT_FILTER === "true",
+  // Subject passed to TriggerProcessing, for meetings Graph returns without one
+  subjectOverride: (process.env.MEETING_SUBJECT_OVERRIDE || "").trim(),
   // SSW tenant ID for filtering external meetings
-  sswTenantId: "ac2f7c34-b935-48e9-abdc-11e5d4fcb2b0",
+  sswTenantId: SSW_TENANT_ID,
 };
 
 /**
@@ -284,26 +291,247 @@ async function fetchMeeting(token) {
   };
 }
 
+// A meeting chat's thread ID. Channel threads end @thread.skype or @thread.tacv2.
+const MEETING_CHAT_ID = /^19:meeting_.+@thread\.v2$/;
+
+/**
+ * The topic of a meeting's chat, or "" when there is none to use. Only a
+ * meeting chat's topic is the meeting title: a channel meeting's thread is the
+ * channel itself, which /chats answers with 400, and a group chat's topic
+ * names the group. So only meeting chat IDs are looked up. Never throws.
+ * GET /chats/{chatId} (Chat.Read.All)
+ */
+async function fetchMeetingChatTopic(token, chatId) {
+  if (!chatId) return "";
+  if (!MEETING_CHAT_ID.test(chatId)) {
+    log("info", "Not a meeting chat (likely a channel meeting), so no chat topic to use", { chatId });
+    return "";
+  }
+
+  try {
+    const graphUrl = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}?$select=topic,chatType`;
+    const response = await fetch(graphUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!response.ok) {
+      log("warn", `Could not read the meeting chat for its topic: ${response.status}`, { chatId });
+      return "";
+    }
+
+    const chat = await response.json();
+    return chat.chatType === "meeting" ? (chat.topic || "").trim() : "";
+  } catch (error) {
+    log("warn", "Could not read the meeting chat for its topic", { chatId, error: error.message });
+    return "";
+  }
+}
+
+/**
+ * The meeting's subject, recovered when Graph leaves it out. Graph omits the
+ * subject (and invitees) of a meeting whose organizer's account is disabled,
+ * though it still serves the meeting by ID; without a subject the transcript
+ * is filed under "general". Falls back to, in order:
+ *   1. the subject passed to TriggerProcessing (MEETING_SUBJECT_OVERRIDE)
+ *   2. our Cosmos record of an earlier run of the same meeting (a recurring
+ *      series keeps one online meeting ID)
+ *   3. the meeting chat's topic
+ * The organizer's calendar event is not tried: the app has no calendar
+ * permission, and a disabled organizer's mailbox may be gone.
+ *
+ * @returns {{ subject: string, source: "graph"|"manual"|"priorRun"|"chatTopic"|"none" }}
+ */
+async function resolveMeetingSubject(token, meeting, { findPriorSubject = cosmos.findPriorMeetingSubject } = {}) {
+  const ids = { userId: CONFIG.userId, meetingId: CONFIG.meetingId };
+
+  if (meeting.subject) {
+    if (CONFIG.subjectOverride) {
+      log("info", "Graph returned the subject, so the manual subject isn't needed", {
+        ...ids,
+        subject: meeting.subject,
+        manualSubject: CONFIG.subjectOverride,
+      });
+    }
+    return { subject: meeting.subject, source: "graph" };
+  }
+
+  if (CONFIG.subjectOverride) {
+    log("info", "Graph returned no subject (organizer likely disabled), using the manual subject", {
+      ...ids,
+      subject: CONFIG.subjectOverride,
+    });
+    return { subject: CONFIG.subjectOverride, source: "manual" };
+  }
+
+  try {
+    const prior = await findPriorSubject(CONFIG.meetingId);
+    if (prior?.subject) {
+      log("warn", "Graph returned no subject (organizer likely disabled), using the subject from an earlier run", {
+        ...ids,
+        subject: prior.subject,
+        fromMeeting: `${prior.projectName}/${prior.meetingId}`,
+      });
+      return { subject: prior.subject, source: "priorRun" };
+    }
+  } catch (error) {
+    log("warn", "Could not look up an earlier run of this meeting for its subject", {
+      ...ids,
+      error: error.message,
+    });
+  }
+
+  const topic = await fetchMeetingChatTopic(token, meeting.chatInfo?.threadId);
+  if (topic) {
+    log("warn", "Graph returned no subject (organizer likely disabled), using the meeting chat's topic", {
+      ...ids,
+      subject: topic,
+    });
+    return { subject: topic, source: "chatTopic" };
+  }
+
+  log("warn", "Graph returned no subject and none could be recovered, filing under 'general'", {
+    ...ids,
+    chatId: meeting.chatInfo?.threadId || null,
+  });
+  return { subject: "", source: "none" };
+}
+
 async function fetchTranscriptMetadata(token) {
   // Graph API endpoint for transcript metadata (includes createdDateTime)
   // GET /users/{userId}/onlineMeetings/{meetingId}/transcripts/{transcriptId}
   const graphUrl = `https://graph.microsoft.com/v1.0/users/${CONFIG.userId}/onlineMeetings/${CONFIG.meetingId}/transcripts/${CONFIG.transcriptId}`;
 
-  const response = await fetch(graphUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  let lastError;
+  let sawNotFound = false;
+  for (let attempt = 0; attempt < TRANSCRIPT_FETCH_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      const delayMs = Math.pow(2, attempt) * 1000;
+      log("warn", "Transcript metadata not ready, retrying after backoff", {
+        attempt: attempt + 1,
+        delayMs,
+      });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
 
-  if (!response.ok) {
+    const response = await fetch(graphUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (response.ok) {
+      return await response.json();
+    }
+
     const errorText = await response.text();
-    throw new Error(
+    lastError = new Error(
       `Failed to fetch transcript metadata: ${response.status} - ${errorText}`,
     );
+
+    // 404 is retryable here: Graph fires the webhook before the transcript is
+    // queryable, so a freshly created transcript can 404 for a while (#153).
+    // Track whether ANY attempt 404'd — a trailing 5xx/429 after a run of
+    // 404s must not disqualify the recovery path below.
+    sawNotFound = sawNotFound || response.status === 404;
+    const isTransient =
+      response.status >= 500 ||
+      response.status === 429 ||
+      response.status === 404;
+    if (!isTransient) {
+      break;
+    }
   }
 
-  return await response.json();
+  // Persistent 404: the notification's transcript ID can be stale or never
+  // resolve (seen with channel meetings, and when recording is stopped and
+  // restarted). Fall back to listing the meeting's transcripts and using the
+  // newest one instead of declaring the run failed.
+  if (sawNotFound) {
+    const recovered = await recoverTranscriptFromList(token);
+    if (recovered) {
+      return recovered;
+    }
+  }
+
+  throw lastError;
+}
+
+async function recoverTranscriptFromList(token) {
+  // GET /users/{userId}/onlineMeetings/{meetingId}/transcripts
+  // Follows @odata.nextLink so multi-page lists are fully considered.
+  let listUrl = `https://graph.microsoft.com/v1.0/users/${CONFIG.userId}/onlineMeetings/${CONFIG.meetingId}/transcripts`;
+  const transcripts = [];
+
+  while (listUrl) {
+    const response = await fetch(listUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      log("warn", `Failed to list meeting transcripts: ${response.status}`, {
+        error: errorText,
+      });
+      return null;
+    }
+
+    const data = await response.json();
+    transcripts.push(...(data.value || []));
+    listUrl = data["@odata.nextLink"] || null;
+  }
+
+  // If the notified ID appears in the list, the ID is valid and Graph's
+  // GET-by-id path is just lagging — substituting a DIFFERENT transcript
+  // would process the wrong recording. Fail with the original error instead
+  // (the failed card carries a Restart button for when Graph catches up).
+  if (transcripts.some((tr) => tr.id === CONFIG.transcriptId)) {
+    log("warn", "Notified transcript ID exists in list; not substituting", {
+      transcriptId: CONFIG.transcriptId,
+    });
+    return null;
+  }
+
+  // Only consider transcripts recent enough to plausibly be the recording
+  // this notification was about. Without this, a recurring meeting would
+  // happily "recover" last week's transcript and report success (exit 0)
+  // for stale data — worse than failing.
+  const maxAgeMs = RECOVERY_MAX_AGE_HOURS * 60 * 60 * 1000;
+  const cutoff = Date.now() - maxAgeMs;
+  const candidates = transcripts.filter(
+    (tr) =>
+      tr.id !== CONFIG.transcriptId &&
+      tr.createdDateTime &&
+      new Date(tr.createdDateTime).getTime() >= cutoff,
+  );
+  if (candidates.length === 0) {
+    log("warn", "No recent alternative transcripts to recover from", {
+      transcriptCount: transcripts.length,
+      maxAgeHours: RECOVERY_MAX_AGE_HOURS,
+    });
+    return null;
+  }
+
+  const newest = candidates.reduce((a, b) =>
+    new Date(a.createdDateTime || 0) >= new Date(b.createdDateTime || 0)
+      ? a
+      : b,
+  );
+
+  log("warn", "Notified transcript ID not found, using newest from list", {
+    notifiedTranscriptId: CONFIG.transcriptId,
+    recoveredTranscriptId: newest.id,
+    createdDateTime: newest.createdDateTime,
+    transcriptCount: transcripts.length,
+  });
+
+  // Point the rest of the pipeline (content download) at the recovered ID.
+  CONFIG.transcriptId = newest.id;
+  return newest;
 }
 
 async function fetchActualParticipantsFromChat(token, chatId, callId) {
@@ -614,12 +842,20 @@ function formatDuration(seconds) {
   return `${hrs} hr ${remainMins} min`;
 }
 
-// Number of times to attempt the transcript-content fetch. Each retry waits
-// 2^attempt seconds (2s, 4s, 8s ... 128s), totalling ~4 minutes worst-case.
-// Transcript-only meetings (no video recording) sometimes notify the webhook
-// before Graph's content endpoint can serve the VTT bytes, returning 5xx until
-// the storage read path catches up.
+// Number of times to attempt the transcript metadata and content fetches.
+// Each retry waits 2^attempt seconds (2s, 4s, 8s ... 128s), totalling ~4
+// minutes worst-case per fetch. Graph notifies the webhook before the
+// transcript is fully readable, so both endpoints can return 404 or 5xx for a
+// while after the notification fires (#153).
 const TRANSCRIPT_FETCH_ATTEMPTS = 8;
+
+// When recovering from the transcript list (notified ID never resolves), only
+// substitute a transcript created within this window. Recurring meetings keep
+// old transcripts on the same onlineMeeting — without a recency cut-off the
+// recovery would happily process last week's recording. 72h covers webhook
+// runs and restarts clicked a day or two later.
+const RECOVERY_MAX_AGE_HOURS =
+  Number(process.env.RECOVERY_MAX_AGE_HOURS) || 72;
 
 async function downloadTranscriptContent(token) {
   // Graph API endpoint for transcript content
@@ -653,9 +889,13 @@ async function downloadTranscriptContent(token) {
       `Failed to download transcript: ${response.status} - ${errorText}`,
     );
 
-    // Only retry on transient server errors (5xx) and rate limits (429).
-    // 4xx auth/permission/not-found errors will not heal on retry.
-    const isTransient = response.status >= 500 || response.status === 429;
+    // Retry transient server errors (5xx), rate limits (429), and 404s —
+    // freshly created transcripts 404 until Graph's read path catches up
+    // (#153). Other 4xx auth/permission errors will not heal on retry.
+    const isTransient =
+      response.status >= 500 ||
+      response.status === 429 ||
+      response.status === 404;
     if (!isTransient) {
       break;
     }
@@ -664,13 +904,60 @@ async function downloadTranscriptContent(token) {
   throw lastError;
 }
 
-// parseSubject / extractProjectName moved to ./parseSubject (shared with the portal
-// meeting-link path); they are imported at the top of this file and re-exported below.
+function parseSubject(subject) {
+  if (!subject) return { displayName: "general", projectSlug: "general", title: "meeting" };
+
+  let displayName = null;
+  let title = subject;
+
+  // Format 1: [ProjectName] Meeting Title
+  const bracketMatch = subject.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (bracketMatch) {
+    displayName = bracketMatch[1].trim();
+    title = bracketMatch[2].trim() || "meeting";
+  }
+
+  // Format 2: ProjectName - Meeting Title (dash separator)
+  // Support both hyphen (-), en dash (–), and em dash (—)
+  if (!displayName) {
+    const dashMatch = subject.match(/^([^-–—]+)\s*[-–—]\s*(.+)$/);
+    if (dashMatch) {
+      const projectPart = dashMatch[1].trim();
+      if (projectPart.length <= 30 && !projectPart.includes(" and ")) {
+        displayName = projectPart;
+        title = dashMatch[2].trim();
+      }
+    }
+  }
+
+  // Format 3: ProjectName: Meeting Title (colon separator)
+  if (!displayName) {
+    const colonMatch = subject.match(/^([^:]+)\s*:\s*(.+)$/);
+    if (colonMatch) {
+      const projectPart = colonMatch[1].trim();
+      if (projectPart.length <= 30 && !projectPart.includes(" and ")) {
+        displayName = projectPart;
+        title = colonMatch[2].trim();
+      }
+    }
+  }
+
+  const resolvedName = displayName || "general";
+  return {
+    displayName: resolvedName,
+    projectSlug: sanitizeId(resolvedName) || "general",
+    title,
+  };
+}
+
+function extractProjectName(subject) {
+  return parseSubject(subject).projectSlug;
+}
 
 function generateFilename(meeting, transcriptDate) {
   // Use transcript createdDateTime (actual recording time)
   // Format: {date}-{time}.vtt (date+time is sufficient for uniqueness)
-  // This becomes the deploy URL: dashboards.sswtiger.com/{project}/{date}-{time}
+  // This becomes the deploy path {project}/{date}-{time}; the host comes from DASHBOARD_BASE_URL
   // Convert to Australian Eastern Time for correct local date
   const date = convertToAustralianDate(transcriptDate);
   const time = convertToAustralianTime(transcriptDate);
@@ -862,10 +1149,11 @@ async function main() {
     const meeting = await fetchMeeting(token);
 
     // Log meeting context early so we know which meeting failed if errors occur later
-    const subject = meeting.subject || "";
+    const { subject, source: subjectSource } = await resolveMeetingSubject(token, meeting);
     meetingSubject = subject; // Store for error reporting
     log("info", "Processing meeting", {
       subject,
+      subjectSource,
       userId: CONFIG.userId,
       meetingId: CONFIG.meetingId,
     });
@@ -911,29 +1199,26 @@ async function main() {
       formatted: meetingDuration,
     });
 
-    // Filter: check meeting invitees (organizer + attendees) for external users
-    // External = UPN contains "client" OR displayName doesn't include "SSW" OR different tenantId
-    // IMPORTANT: Must run BEFORE subject filter so external meetings are silently dropped
-    // (subject filter sends "skipped" notifications — external meetings must not trigger those)
-    const inviteeCheck = checkMeetingInviteesForExternal(meeting);
-    if (inviteeCheck.hasExternal) {
-      outputResult({
-        skipped: true,
-        reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
-        meetingDuration,
-      });
-      process.exit(0);
-    }
+    // 仅旧版公开容器继续按参会者身份跳过会议。
+    if (!usesPrivateContainer()) {
+      const inviteeCheck = checkMeetingInviteesForExternal(meeting);
+      if (inviteeCheck.hasExternal) {
+        outputResult({
+          skipped: true,
+          reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
+          meetingDuration,
+        });
+        process.exit(0);
+      }
 
-    // Filter: skip meetings with external participants (non-SSW tenantId)
-    // Uses chatParticipants already fetched above
-    if (hasExternalParticipants(chatParticipants)) {
-      outputResult({
-        skipped: true,
-        reason: `Meeting has external participants (non-SSW): "${subject}"`,
-        meetingDuration,
-      });
-      process.exit(0);
+      if (hasExternalParticipants(chatParticipants)) {
+        outputResult({
+          skipped: true,
+          reason: `Meeting has external participants (non-SSW): "${subject}"`,
+          meetingDuration,
+        });
+        process.exit(0);
+      }
     }
 
     if (CONFIG.skipSubjectFilter) {
@@ -945,6 +1230,8 @@ async function main() {
         reason: `Subject does not match filter pattern '${CONFIG.meetingFilterPattern}': "${subject}"`,
         meetingSubject: subject,
         joinWebUrl: meeting.joinWebUrl || "",
+        // So the card's Process Anyway queues this transcript, not every one
+        transcriptId: CONFIG.transcriptId,
         participants: meeting.participants || [],
         meetingDuration,
       });
@@ -972,9 +1259,12 @@ async function main() {
     const transcriptPath = await saveTranscript(content, filename);
 
     // Output result as JSON to stdout (includes notification info)
+    // transcriptId reflects the transcript actually processed — it differs
+    // from GRAPH_TRANSCRIPT_ID when list recovery substituted a newer one.
     outputResult({
       success: true,
       transcriptPath,
+      transcriptId: CONFIG.transcriptId,
       projectName,
       displayName,
       meetingDate,
@@ -1024,7 +1314,10 @@ if (require.main === module) {
 module.exports = {
   getGraphToken,
   fetchMeeting,
+  fetchMeetingChatTopic,
+  resolveMeetingSubject,
   fetchTranscriptMetadata,
+  recoverTranscriptFromList,
   fetchActualParticipantsFromChat,
   downloadTranscriptContent,
   saveTranscript,

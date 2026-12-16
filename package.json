@@ -5,11 +5,8 @@
   "main": "processor/index.js",
   "scripts": {
     "start": "node processor/index.js",
-    "test": "node --test lib/**/*.test.js processor/**/*.test.js scripts/**/*.test.js",
-    "tiger:security": "node scripts/tiger-security.js",
-    "lint": "biome check",
-    "lint:fix": "biome check --write",
-    "format": "biome format --write"
+    "test": "node --test lib/**/*.test.js processor/**/*.test.js scripts/**/*.test.js azure-function/**/*.test.js",
+    "tiger:security": "node scripts/tiger-security.js"
   },
   "keywords": [
     "meeting",
@@ -29,8 +26,5 @@
   },
   "engines": {
     "node": ">=20.0.0"
-  },
-  "devDependencies": {
-    "@biomejs/biome": "^2.5.4"
   }
 }

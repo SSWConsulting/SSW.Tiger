@@ -46,7 +46,10 @@ SSW.Tiger/
 ├── infra/                               # Bicep IaC
 │   ├── main.bicep                       # Orchestrator
 │   ├── staging.bicepparam               # Environment params
+│   ├── portal*.bicep / portal-*.bicepparam  # Portal App Service + shared plan
 │   └── modules/                         # Per-resource modules
+├── portal/                              # Authenticated report Portal (standalone Node app, see portal/README.md)
+├── scripts/                             # Portal release/smoke checks and maintenance scripts
 ├── .claude/
 │   ├── agents/                          # 6 analysis agent prompts
 │   └── skills/                          # 6 user-facing skill definitions
@@ -141,6 +144,7 @@ Skills in `.claude/skills/` are user-facing workflows that orchestrate the agent
 projects/{project-name}/
 ├── {YYYY-MM-DD-HHmmss}/            # Meeting folder (self-contained)
 │   ├── transcript.vtt               # Input
+│   ├── history/                     # Input — prior meetings' analysis from Cosmos DB + status.json
 │   ├── analysis/
 │   │   ├── timeline.json            # Intermediate (agent output)
 │   │   ├── people.json              # Intermediate

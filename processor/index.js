@@ -21,6 +21,9 @@ const { validateTranscriptFilename, setupProjectStructure } = require("./project
 const { validateCredentials, invokeClaude, hasConsolidatedAnalysis } = require("./claudeRunner");
 const { checkOutputExists, copyToOutputDirectory, deployDashboard, persistToCosmos, deployProjectIndex } = require("./deployer");
 const { validateAndRepairDashboard } = require("./dashboardValidator");
+const { publishTranscript } = require("./transcriptHubPublisher");
+const { writeMeetingHistory } = require("./meetingHistory");
+const { applyDashboardTitle } = require("../lib/dashboardTitle");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const OUTPUT_DIR = process.env.OUTPUT_DIR || path.join(ROOT_DIR, "output");
@@ -82,6 +85,34 @@ async function processTranscript(transcriptPath, projectSlug) {
   // Setup project structure
   await setupProjectStructure({ meetingPath, transcriptPath: resolvedPath });
 
+  // Archive the raw transcript to the hub repo (non-fatal, opt-in).
+  // Runs before analysis so the .vtt survives even if the pipeline dies.
+  try {
+    const hubResult = await publishTranscript({
+      transcriptPath: resolvedPath,
+      projectSlug,
+      meetingId,
+    });
+    if (hubResult.published) {
+      log("info", "Raw transcript published to hub", { path: hubResult.path });
+    } else if (hubResult.failed) {
+      // Distinguishable from benign skips: these mean archiving is broken
+      log("error", "Transcript hub publish failed (non-fatal)", {
+        reason: hubResult.reason,
+        detail: hubResult.detail,
+      });
+    } else if (hubResult.reason !== "disabled") {
+      log("info", "Transcript hub publish skipped", { reason: hubResult.reason });
+    }
+  } catch (err) {
+    log("error", "Failed to publish transcript to hub (non-fatal)", {
+      error: err.message,
+    });
+  }
+
+  // Pull prior meetings for the longitudinal-analyzer (non-fatal)
+  const history = await writeMeetingHistory({ projectName: projectSlug, meetingId, meetingPath });
+
   // Invoke Claude Code CLI (uses display name for human-readable prompt)
   await invokeClaudeWithRetry({
     projectName: displayName,
@@ -113,6 +144,17 @@ async function processTranscript(transcriptPath, projectSlug) {
     log("warn", "Dashboard validation step failed (non-fatal)", { error: err.message });
   }
 
+  // Set the <title> in code: "SSW Tiger - TV - Meeting Dashboard (Fri 09/10/2026)".
+  // The model has written wrong weekdays before, and the title is what browser
+  // tabs, link previews and Teams show.
+  try {
+    const html = await fs.readFile(canonicalPath, "utf-8");
+    const titled = applyDashboardTitle(html, { fallbackProjectName: displayName, meetingDate });
+    if (titled !== html) await fs.writeFile(canonicalPath, titled, "utf-8");
+  } catch (err) {
+    log("warn", "Dashboard title step failed (non-fatal)", { error: err.message });
+  }
+
   // Deploy to Azure Blob Storage
   const {
     deployedUrl,
@@ -123,6 +165,8 @@ async function processTranscript(transcriptPath, projectSlug) {
     dashboardPath: canonicalPath,
     projectName: projectSlug,
     meetingId,
+    displayName,
+    requireProtection: history.includesProtectedMeetings === true,
   });
 
   // Persist to Cosmos DB (non-fatal)

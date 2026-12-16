@@ -1,156 +1,49 @@
-#!/usr/bin/env node
-
-const fs = require("node:fs").promises;
+const fs = require("node:fs/promises");
+const os = require("node:os");
 const path = require("node:path");
 const { BlobServiceClient } = require("@azure/storage-blob");
 const { DefaultAzureCredential } = require("@azure/identity");
+const { detectVttSpeakerLabels } = require("./downloadTranscript");
+const { validateTranscriptFilename } = require("./projectSetup");
 const { log } = require("../lib/logger");
 
-const MAX_TRANSCRIPT_BYTES = 10 * 1024 * 1024;
-const FILE_NAME_PATTERN = /^(\d{4}-\d{2}-\d{2})-(\d{6})(?:-([a-f0-9]{8}))?\.vtt$/;
-const VTT_CUE_PATTERN = /^\s*(?:\d{2}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{2}:)?\d{2}:\d{2}\.\d{3}(?:\s|$)/m;
+async function downloadUploadedTranscript({ env = process.env, service } = {}) {
+  const { TRANSCRIPT_STORAGE_ACCOUNT: account, TRANSCRIPT_BLOB_NAME: blobName, UPLOAD_FILENAME: filename,
+    UPLOAD_PROJECT_NAME: displayName, UPLOAD_PROJECT_SLUG: projectName } = env;
+  if (!account || !blobName || !filename || !displayName || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectName || "") ||
+      path.basename(filename) !== filename) throw new Error("Invalid uploaded transcript configuration");
 
-function readConfig(env = process.env) {
-  const config = {
-    accountName: env.TRANSCRIPT_STORAGE_ACCOUNT,
-    containerName: env.TRANSCRIPT_STORAGE_CONTAINER,
-    blobName: env.TRANSCRIPT_BLOB_NAME,
-    fileName: env.UPLOAD_FILENAME,
-    requestId: env.UPLOAD_REQUEST_ID,
-    projectName: env.UPLOAD_PROJECT_NAME,
-    projectSlug: env.UPLOAD_PROJECT_SLUG,
-    connectionString: env.TRANSCRIPT_STORAGE_CONNECTION,
-    outputDir: env.OUTPUT_PATH ? path.dirname(env.OUTPUT_PATH) : path.join(process.cwd(), "dropzone"),
-  };
-  // Explicit required list (matches downloadFromMeetingLink.readConfig) rather than
-  // "everything except outputDir" — adding an optional field must not make it required.
-  const required = ["containerName", "blobName", "fileName", "requestId", "projectName", "projectSlug"];
-  const missing = required.filter((key) => !config[key]);
-  if (missing.length) throw new Error(`Missing uploaded transcript configuration: ${missing.join(", ")}`);
-  // accountName is only needed for the managed-identity path; a connection string
-  // carries its own BlobEndpoint.
-  if (!config.accountName && !config.connectionString) {
-    throw new Error("Missing uploaded transcript configuration: accountName");
-  }
-  if (!FILE_NAME_PATTERN.test(config.fileName) || path.basename(config.fileName) !== config.fileName) {
-    throw new Error("Invalid canonical uploaded transcript filename");
-  }
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(config.projectSlug)) {
-    throw new Error("Invalid uploaded transcript project slug");
-  }
-  return config;
-}
-
-/**
- * Detect <v> speaker labels in the uploaded VTT. Mirrors detectVttSpeakerLabels
- * in downloadTranscript.js so uploaded transcripts get the same boardroom /
- * profile-photo handling. The Graph path derives this from the meeting; the
- * upload path has no meeting object, so we recompute it from the VTT text.
- * @returns {{hasSpeakerLabels: boolean, taggedSpeakerCount: number, taggedSpeakers: string[]}}
- */
-function detectVttSpeakers(content) {
-  const speakerMatches = content.match(/<v ([^>]+)>/g);
-  if (!speakerMatches || speakerMatches.length === 0) {
-    return { hasSpeakerLabels: false, taggedSpeakerCount: 0, taggedSpeakers: [] };
-  }
-  const taggedSpeakers = [...new Set(speakerMatches.map((m) => m.replace(/<v ([^>]+)>/, "$1")))];
-  return { hasSpeakerLabels: true, taggedSpeakerCount: taggedSpeakers.length, taggedSpeakers };
-}
-
-function validateDownloadedVtt(buffer) {
-  if (!Buffer.isBuffer(buffer)) buffer = Buffer.from(buffer || []);
-  if (!buffer.length) throw new Error("Uploaded transcript is empty");
-  if (buffer.length > MAX_TRANSCRIPT_BYTES) throw new Error("Uploaded transcript exceeds 10 MB");
-  let content;
-  try {
-    content = new TextDecoder("utf-8", { fatal: true }).decode(buffer).replace(/^\uFEFF/, "");
-  } catch {
-    throw new Error("Uploaded transcript is not valid UTF-8");
-  }
-  if (!content.startsWith("WEBVTT") || (content.charAt(6) && !/[\r\n \t]/.test(content.charAt(6)))) {
-    throw new Error("Uploaded transcript does not have a valid WEBVTT header");
-  }
-  if (!VTT_CUE_PATTERN.test(content)) {
-    throw new Error("Uploaded transcript does not contain a valid WEBVTT cue");
-  }
-  return content;
-}
-
-async function downloadUploadedTranscript({ env = process.env, credential, blobServiceClient } = {}) {
-  const config = readConfig(env);
-  // Same local-dev seam as functions-portal/src/services/submissionStorage.js — see the
-  // rationale there. In Azure the Job uses its managed identity; a developer with
-  // only control-plane Contributor supplies an account-key/SAS connection string.
-  const service =
-    blobServiceClient ||
-    (config.connectionString
-      ? BlobServiceClient.fromConnectionString(config.connectionString)
-      : new BlobServiceClient(
-          `https://${config.accountName}.blob.core.windows.net`,
-          credential || new DefaultAzureCredential(),
-        ));
-  const blob = service.getContainerClient(config.containerName).getBlockBlobClient(config.blobName);
+  const { meetingDate } = validateTranscriptFilename(filename);
+  service ??= new BlobServiceClient(`https://${account}.blob.core.windows.net`, new DefaultAzureCredential());
+  const blob = service.getContainerClient("transcript-submissions").getBlockBlobClient(blobName);
   const properties = await blob.getProperties();
-  if (properties.contentLength > MAX_TRANSCRIPT_BYTES) throw new Error("Uploaded transcript exceeds 10 MB");
-  const buffer = await blob.downloadToBuffer();
-  const content = validateDownloadedVtt(buffer);
+  if (!properties.contentLength || properties.contentLength > 10 * 1024 * 1024) {
+    throw new Error("Invalid uploaded transcript size");
+  }
+  const bytes = await blob.downloadToBuffer(0, properties.contentLength, {
+    conditions: { ifMatch: properties.etag },
+  });
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 
-  await fs.mkdir(config.outputDir, { recursive: true });
-  const transcriptPath = env.OUTPUT_PATH || path.join(config.outputDir, config.fileName);
-  await fs.writeFile(transcriptPath, content, "utf8");
-  const match = config.fileName.match(FILE_NAME_PATTERN);
-
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "tiger-upload-"));
+  const transcriptPath = path.join(directory, filename);
+  await fs.writeFile(transcriptPath, content, { mode: 0o600 });
   return {
-    success: true,
-    transcriptPath,
-    projectName: config.projectSlug,
-    displayName: config.projectName,
-    meetingDate: match[1],
-    filename: config.fileName,
-    meetingSubject: `${config.projectName} - Uploaded transcript`,
-    participants: [],
-    invitees: [],
-    meetingDuration: "",
-    vttInfo: detectVttSpeakers(content),
-    requestId: config.requestId,
+    success: true, transcriptPath, projectName, displayName, meetingDate, filename,
+    meetingSubject: `${displayName} - Uploaded transcript`,
+    participants: [], invitees: [], meetingDuration: "",
+    vttInfo: detectVttSpeakerLabels(content),
   };
 }
 
-/**
- * Azure Storage errors are not always self-describing: getProperties() is a HEAD
- * request, and a HEAD response carries no body, so the SDK has nothing to build a
- * message from — a 403 from a missing Blob Data role surfaces as message:"".
- * Always surface statusCode/code so the cause is visible in the Job logs.
- */
-function describeError(error) {
-  const statusCode = error?.statusCode ?? error?.response?.status;
-  const message = error?.message || error?.details?.message || "";
-  // error.name only adds information when there is no message — otherwise it is
-  // just the noise "code=Error" on every ordinary throw.
-  const code = error?.code || (message ? undefined : error?.name);
-  const parts = [message, code && `code=${code}`, statusCode && `status=${statusCode}`].filter(Boolean);
-  return parts.length ? parts.join(" ") : "Unknown error (no message, code or status)";
-}
-
-async function main() {
-  try {
-    const result = await downloadUploadedTranscript();
-    console.log(JSON.stringify(result));
-  } catch (error) {
-    const message = describeError(error);
-    log("error", "Failed to download uploaded transcript", { error: message });
-    console.log(JSON.stringify({ error: true, message }));
+if (require.main === module) {
+  downloadUploadedTranscript().then(result => console.log(JSON.stringify(result))).catch(error => {
+    log("error", "Failed to download uploaded transcript", {
+      message: error.message, code: error.code, status: error.statusCode,
+    });
+    console.log(JSON.stringify({ error: true, message: "Failed to download uploaded transcript." }));
     process.exitCode = 1;
-  }
+  });
 }
 
-if (require.main === module) main();
-
-module.exports = {
-  MAX_TRANSCRIPT_BYTES,
-  readConfig,
-  validateDownloadedVtt,
-  detectVttSpeakers,
-  describeError,
-  downloadUploadedTranscript,
-};
+module.exports = { downloadUploadedTranscript };

@@ -356,6 +356,9 @@ LOGIC_APP_URL (Logic App HTTP trigger)
 
 **Permissions Required**:
 - `OnlineMeetings.Read.All` - Read meeting metadata
+- `OnlineMeetingTranscript.Read.All` - Access transcripts
+- `User.Read.All` - Check whether meeting organizers are still active (organizer check)
+- `Chat.Read.All` - Read meeting chat messages (actual participants) and the meeting chat's topic (subject fallback when the organizer is disabled)
 - `CallRecords.Read.All` - Access transcripts
 - `Chat.Create` - Send notifications (optional)
 
@@ -449,10 +452,35 @@ MEETING_FILTER_PATTERN=sprint      # Regex pattern (default: "sprint")
 LOGIC_APP_URL=...                  # Logic App HTTP trigger
 CHECK_CANCELLATION_URL=...         # Cancel endpoint
 
+# Transcript hub publish (central raw-transcript archive)
+TRANSCRIPT_HUB_REPO=SSWConsulting/SSW.Tiger-Transcripts  # unset = disabled
+TRANSCRIPT_HUB_APP_ID=...                # GitHub App scoped to the hub repo
+TRANSCRIPT_HUB_APP_PRIVATE_KEY=...       # PEM (literal \n escapes OK)
+TRANSCRIPT_HUB_APP_INSTALLATION_ID=...
+TRANSCRIPT_HUB_TOKEN=...                 # PAT alternative for local testing
+
 # Mock Testing
 USE_MOCK_TRANSCRIPT=true
 MOCK_TRANSCRIPT_PATH=./test.vtt
 ```
+
+> **Transcript hub publish** - Tiger persists only the dashboard (Blob) and
+> analysis (Cosmos); the raw `.vtt` is discarded when the container exits. Set
+> `TRANSCRIPT_HUB_REPO` to also publish the raw transcript to the central hub
+> repo at `transcripts/{projectSlug}/{meetingId}.vtt`, for projects opted in
+> via the hub's `apps.json` allowlist
+> ([SSW.Tiger#134](https://github.com/SSWConsulting/SSW.Tiger/issues/134)).
+> Auth is a GitHub App scoped to the hub repo only (or a fine-grained PAT for
+> local testing). Runs before analysis and is best-effort - a failure never
+> blocks processing, but failure-shaped outcomes (`no-credentials`,
+> `hub-unreachable`, `hub-not-private`, `allowlist-invalid`) log at ERROR with
+> a reason code, distinct from benign INFO skips (`not-allowlisted`,
+> `unchanged`), so a broken archive is visible in the logs. Replays are
+> idempotent: identical bytes are skipped, changed bytes update in place.
+> **The hub repo must stay private permanently** - transcripts are verbatim
+> speech including client names. The publisher checks visibility on every run
+> and refuses to publish (`hub-not-private`) if the repo is ever flipped
+> public; pair this with the org setting restricting visibility changes.
 
 ### Bicep Parameters
 
@@ -627,6 +655,47 @@ ContainerAppConsoleLogs_CL
 - **Check**: DASHBOARD_STORAGE_ACCOUNT is set
 - **Solution**: Verify DASHBOARD_STORAGE_ACCOUNT and run az login
 
+**Issue**: A recurring meeting silently stopped being processed (no webhook, no error)
+- **Check**: Is the meeting's organizer still active? The organizer is whoever created the Teams meeting (the `Oid` in the join URL), even for channel meetings that Outlook shows as organised by the team. Graph sends no transcript notification for meetings whose organizer is disabled. The meeting and its transcripts are still served by ID while the account is disabled (not deleted), but the `$filter=JoinWebUrl` lookup returns `404 - 3004: Meeting properties are not found`.
+- **Solution**: Hand the meeting over - see [What to Do When Someone's Account Is Disabled](https://sswtiger.com/docs/when-someones-account-is-disabled). `CheckMeetingOrganizers` warns the team automatically (see below).
+- **Recover a missed meeting**: POST its join URL to `TriggerProcessing`. When the JoinWebUrl lookup 404s it builds the meeting ID from the join URL (`base64("1*{organizerId}*{messageId}**{threadId}")`, see `meetingId.js`) and queues every transcript from the latest occurrence. Pass `transcriptId` to queue just that one; the "skipped" card's Process Anyway button does, so each card only processes its own transcript. Pass `subject` too, so the meeting files under its project rather than `general` (see below):
+
+  ```bash
+  curl -X POST https://func-tiger-staging.azurewebsites.net/api/TriggerProcessing \
+    -H "Content-Type: application/json" -H "Accept: application/json" \
+    -d '{"joinUrl": "https://teams.microsoft.com/l/meetup-join/...", "subject": "SSW Design - Sprint Review"}'
+  ```
+
+  Or open `.../api/TriggerProcessing?joinUrl=<encoded>&subject=<encoded>` in a browser and confirm. `subject` is trimmed and capped at 255 characters; a blank one is ignored.
+- **Subject and project**: Graph also leaves out the subject (and invitees) of a meeting whose organizer is disabled, which would file it under `general`. The processor (`resolveMeetingSubject()` in `downloadTranscript.js`) uses, in order: Graph's subject when present (a manual one is then ignored, logged at info); the `subject` passed to `TriggerProcessing` (reaches the job as `MEETING_SUBJECT_OVERRIDE`); the subject stored by the latest earlier run of the same series in Cosmos (`teamsMeeting.subject`, matched on `teamsMeeting.onlineMeetingId`); then the meeting chat's topic (`GET /chats/{threadId}`, only for meeting chats, `19:meeting_…@thread.v2`). Channel meetings (`@thread.skype`, `@thread.tacv2`) have no meeting chat, so the lookup is skipped. With none of these, it files under `general` and logs `Graph returned no subject and none could be recovered`. The resolved subject feeds the project, dashboard, cards and Cosmos, so once a manual run is stored, later runs of the series recover it from Cosmos. The Restart button on a run's card keeps its manual subject. Meetings processed before `teamsMeeting` was stored can't be recovered from Cosmos.
+
+### Organizer check (`CheckMeetingOrganizers`)
+
+A timer function that runs daily at 22:00 UTC (8-9am Sydney):
+
+1. Reads meetings processed in the last 45 days from Cosmos that have a `teamsMeeting` (organizer, Graph meeting ID, transcript ID, subject, participants - written by the processor from `GRAPH_USER_ID`, `GRAPH_MEETING_ID`, `PROCESSED_TRANSCRIPT_ID` (falling back to `GRAPH_TRANSCRIPT_ID`), `MEETING_SUBJECT` and `PARTICIPANTS_JSON`)
+2. Keeps the latest occurrence of each series, skipping any series already alerted
+3. Looks up each organizer with `GET /users/{id}?$select=accountEnabled,displayName` (`User.Read.All`)
+4. For each series whose organizer is disabled (or deleted), posts a `notificationType: "organizer-disabled"` card to the series' participants (minus the organizer) via the Logic App, linking to the docs page
+5. Sets `organizerAlertSentAt` on that meeting's Cosmos document, so each series is alerted once. If the Logic App call fails it isn't set, so the next run retries. Reprocessing the meeting keeps the marker (`upsertMeeting()` carries it over), so it doesn't trigger a second alert
+
+Meetings processed before this change have no `teamsMeeting`, so they aren't checked.
+
+**One-off setup** - the Logic App is configured in the Portal, so add the new card there:
+
+1. Open the `TigerTeams` Logic App > Logic app code view
+2. In the HTTP trigger's request schema, add `"organizerName": { "type": "string" }` and `"docsUrl": { "type": "string" }`
+3. Add the case from [`infra/logic-app/organizer-disabled-case.json`](infra/logic-app/organizer-disabled-case.json) under `For_each > Switch > cases`. Without it, the payload falls through to the default "dashboard ready" card
+
+Optional app setting: `ORGANIZER_DOCS_URL` overrides the docs link.
+
+**Logs**:
+```kusto
+AppTraces
+| where Message has "Organizer"
+| project TimeGenerated, Message
+```
+
 ---
 
 ## 🔐 Secrets Management
@@ -682,6 +751,7 @@ SSW.Tiger/
 │   │       ├── TranscriptWebhook.js        # Webhook receiver
 │   │       ├── ProcessTranscriptQueue.js   # Job trigger
 │   │       ├── RenewSubscription.js        # Auto-renewal (timer)
+│   │       ├── CheckMeetingOrganizers.js   # Disabled-organizer warning (timer)
 │   │       └── CancelProcessing.js         # Cancel endpoint
 │   └── scripts/
 │       └── Create-GraphSubscription.ps1    # Initial subscription setup
