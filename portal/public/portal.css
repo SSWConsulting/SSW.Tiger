@@ -10,7 +10,7 @@
   --radius: 12px;
 }
 * { box-sizing: border-box; }
-/* 预留滚动条空间，避免长短页面切换时内容横移。 */
+/* Reserve scrollbar space so content does not shift between short and long pages. */
 html { scrollbar-gutter: stable; }
 @supports not (scrollbar-gutter: stable) { html { overflow-y: scroll; } }
 body { margin: 0; min-height: 100svh; display: flex; flex-direction: column; }
@@ -125,7 +125,7 @@ h2 { font-size: 20px; }
   .message-actions .button { width: 100%; }
 }
 
-/* 项目页沿用公共 main 容器宽度，与首页保持对齐。 */
+/* Project pages use the shared main container width to stay aligned with the home page. */
 .project-page .breadcrumb { margin-bottom: 24px; font-size: 16px; }
 .project-page .breadcrumb a { color: var(--accent); font-weight: 500; }
 .project-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 36px; }

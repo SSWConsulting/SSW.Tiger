@@ -28,6 +28,7 @@ test('release rejects cross-environment apps, origins, issuers and invalid opera
   const staging = releaseConfig({ ...env, TARGET: 'staging', PORTAL_APP_NAME: 'app-tiger-portal-staging',
     PORTAL_ORIGIN: 'https://portal.sswtiger.com', OIDC_ISSUER: 'https://identity.ssw.com.au' });
   assert.equal(staging.storage, 'satigerstagingweb');
+  assert.equal(staging.legacyHosts, '', 'the staging Portal does not handle legacy hosts');
   assert.equal(infrastructureParameters(staging).parameters.managedIdentityName.value, 'id-tiger-staging');
 });
 
