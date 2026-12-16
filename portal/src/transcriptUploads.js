@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { BlobServiceClient } from '@azure/storage-blob';
+import { sydneyParts } from './dates.js';
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024;
@@ -13,7 +14,18 @@ export class UploadError extends Error {
   }
 }
 
-export async function readTranscriptUpload(req) {
+// Must match sanitizeId in lib/sanitize.js, which names projects from Teams subjects. The Portal is packaged without lib/.
+export function projectSlug(name) {
+  return name.toLowerCase().replace(/[\s./\\]+/g, '-').replace(/[^a-z0-9-]/g, '').replace(/-{2,}/g, '-').replace(/^-|-$/g, '');
+}
+
+function isMeetingDate(value, today) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value > today) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+export async function readTranscriptUpload(req, now = new Date()) {
   const contentType = req.headers['content-type'];
   if (!/^multipart\/form-data\s*;/i.test(contentType || '')) {
     throw new UploadError(400, 'Choose a transcript file to upload.');
@@ -40,10 +52,14 @@ export async function readTranscriptUpload(req) {
 
   const project = form.get('projectName');
   const displayName = typeof project === 'string' ? project.trim() : '';
-  const slug = displayName.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+  const slug = projectSlug(displayName);
   if (!slug || displayName.length > 100) {
     throw new UploadError(400, 'Enter a project name with at least one letter or number and up to 100 characters.');
+  }
+
+  const meetingDate = form.get('meetingDate');
+  if (!isMeetingDate(meetingDate, sydneyParts(now).date)) {
+    throw new UploadError(400, 'Enter the meeting date. It cannot be in the future.');
   }
 
   const file = form.get('file');
@@ -61,28 +77,28 @@ export async function readTranscriptUpload(req) {
   if (!/^WEBVTT(?:[\r\n \t]|$)/.test(content) || !VTT_CUE.test(content)) {
     throw new UploadError(400, 'The transcript must have a WEBVTT header and at least one timed cue.');
   }
-  return { project: { displayName, slug }, bytes: Buffer.from(content) };
+  return { project: { displayName, slug }, meetingDate, bytes: Buffer.from(content) };
 }
 
-function canonicalFileName(now, requestId) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Australia/Sydney', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).formatToParts(now);
-  const { year, month, day, hour, minute, second } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+// The processor reads the report date from the file name, so it must carry the meeting date, not the upload date.
+function canonicalFileName(meetingDate, submittedAt, requestId) {
   const suffix = createHash('sha256').update(requestId).digest('hex').slice(0, 8);
-  return `${year}-${month}-${day}-${hour}${minute}${second}-${suffix}.vtt`;
+  return `${meetingDate}-${sydneyParts(submittedAt).time}-${suffix}.vtt`;
 }
 
 export function createTranscriptUploads(account, credential, {
   container = new BlobServiceClient(`https://${account}.blob.core.windows.net`, credential).getContainerClient(CONTAINER),
-  send = fetch, now = () => new Date(), id = randomUUID, submissions,
+  send = fetch, now = () => new Date(), id = randomUUID, submissions, findProject,
 } = {}) {
   return {
-    async submit({ project, bytes }, user) {
+    async submit({ project: requested, meetingDate, bytes }, user) {
+      // Reports supply the project heading, so keep the published name when a variant maps to the same project.
+      const existing = await findProject?.(requested.slug);
+      const keepName = existing && existing.displayName !== requested.slug && existing.displayName.length <= 100;
+      const project = keepName ? { ...requested, displayName: existing.displayName } : requested;
       const requestId = id();
       const submittedAt = now();
-      const fileName = canonicalFileName(submittedAt, requestId);
+      const fileName = canonicalFileName(meetingDate, submittedAt, requestId);
       const blobName = `submissions/${requestId}/${fileName}`;
       const blob = container.getBlockBlobClient(blobName);
       const token = await credential.getToken('https://storage.azure.com/.default');

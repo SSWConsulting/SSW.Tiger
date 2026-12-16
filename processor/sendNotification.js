@@ -71,6 +71,10 @@ function parseParticipants() {
 async function sendViaLogicApp(candidates) {
   const participants = await filterSswNotificationRecipients(candidates, getGraphToken);
   if (participants.length === 0) {
+    // Nobody would learn the password, so this must not pass as a successful run.
+    if (CONFIG.notificationType === "completed" && CONFIG.passwordProtected) {
+      throw new Error("Password-protected dashboard has no verified SSW recipients");
+    }
     log("warn", "No verified SSW recipients, skipping notification");
     return { success: true, recipientCount: 0, skipped: true };
   }

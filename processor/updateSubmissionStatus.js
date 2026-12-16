@@ -7,7 +7,7 @@ const previousStatus = {
 };
 
 async function updateSubmissionStatus({
-  requestId, projectName, status, dashboardUrl, failureReason,
+  requestId, projectName, status, dashboardUrl, passwordProtected, failureReason,
 }, container) {
   const transition = previousStatus[status];
   if (!Object.hasOwn(previousStatus, status)) throw new Error("Invalid submission status");
@@ -22,6 +22,7 @@ async function updateSubmissionStatus({
     }
     operations.push(
       { op: "set", path: "/dashboardPath", value: `${url.pathname.replace(/\/$/, "")}/` },
+      { op: "set", path: "/passwordProtected", value: passwordProtected === true },
       { op: "set", path: "/failureReason", value: null },
     );
   }
@@ -37,12 +38,12 @@ async function updateSubmissionStatus({
 }
 
 async function main() {
-  const [status, detail] = process.argv.slice(2);
+  const [status, detail, passwordProtected] = process.argv.slice(2);
   const { UPLOAD_REQUEST_ID: requestId, UPLOAD_PROJECT_SLUG: projectName } = process.env;
   if (!requestId) return;
   const { getSubmissionsContainer } = require("../lib/cosmosClient");
   await updateSubmissionStatus({
-    requestId, projectName, status, dashboardUrl: detail, failureReason: detail,
+    requestId, projectName, status, dashboardUrl: detail, passwordProtected: passwordProtected === "true", failureReason: detail,
   }, getSubmissionsContainer());
 }
 

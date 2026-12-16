@@ -19,14 +19,17 @@ export function createStorage(config) {
   const readSubmissionPassword = config.keyVaultUrl && createSubmissionPasswordReader(
     database.container(config.meetingSecurityContainer), new SecretClient(config.keyVaultUrl, credential),
   );
+  const reports = service.getContainerClient(config.container);
   return {
     meetings: database.container(config.meetingContainer),
-    reports: service.getContainerClient(config.container),
+    reports,
     sessions: new SessionStore(service.getContainerClient(config.sessionContainer)),
     users: new UserStore(database.container(config.userContainer), config.issuer),
     submissions,
     readSubmissionPassword,
-    transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential, { submissions }),
+    transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential, {
+      submissions, findProject: async slug => (await listProjects(reports, slug))[0],
+    }),
   };
 }
 

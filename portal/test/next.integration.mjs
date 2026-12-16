@@ -119,6 +119,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   const contentType = 'multipart/form-data; boundary=test-boundary';
   const body = (filename, transcript) => [
     '--test-boundary', 'Content-Disposition: form-data; name="projectName"', '', 'Demo Project',
+    '--test-boundary', 'Content-Disposition: form-data; name="meetingDate"', '', '2026-11-03',
     '--test-boundary', `Content-Disposition: form-data; name="file"; filename="${filename}"`,
     'Content-Type: text/vtt', '', transcript, '--test-boundary--', '',
   ].join('\r\n');
@@ -137,6 +138,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal(accepted.status, 202);
   assert.deepEqual(await accepted.json(), { requestId: 'upload-1', status: 'accepted' });
   assert.equal(submitted.upload.project.slug, 'demo-project');
+  assert.equal(submitted.upload.meetingDate, '2026-11-03');
   assert.equal(submitted.upload.bytes.toString(), vtt);
   assert.equal(submitted.actor.id, user.id);
   const history = await request('/_portal/submissions', { headers });

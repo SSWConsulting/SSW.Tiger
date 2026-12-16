@@ -1,5 +1,6 @@
 import { createElement as h, useRef, useState } from 'react';
 import { PortalLayout } from './components.js';
+import { sydneyParts } from './dates.js';
 
 export function UploadPage({ user, submissionsEnabled }) {
   const [result, setResult] = useState(null);
@@ -7,6 +8,7 @@ export function UploadPage({ user, submissionsEnabled }) {
   const [file, setFile] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [errors, setErrors] = useState({});
+  const [today] = useState(() => sydneyParts().date);
   const fileInput = useRef(null);
   const chooseFile = useRef(null);
 
@@ -22,11 +24,13 @@ export function UploadPage({ user, submissionsEnabled }) {
     const form = event.currentTarget;
     const projectInput = form.elements.namedItem('projectName');
     const projectError = projectInput.value.trim() ? '' : 'Enter a project name.';
+    const dateInput = form.elements.namedItem('meetingDate');
+    const dateError = dateInput.validity.valid ? '' : 'Enter the meeting date. It cannot be in the future.';
     const fileError = file ? '' : 'Choose a .vtt file.';
     setResult(null);
-    setErrors({ project: projectError, file: fileError });
-    if (projectError || fileError) {
-      (projectError ? projectInput : chooseFile.current).focus();
+    setErrors({ project: projectError, date: dateError, file: fileError });
+    if (projectError || dateError || fileError) {
+      (projectError ? projectInput : dateError ? dateInput : chooseFile.current).focus();
       return;
     }
 
@@ -89,6 +93,15 @@ export function UploadPage({ user, submissionsEnabled }) {
                   }
                 } }),
               errors.project && h('p', { id: 'project-name-error', className: 'upload-error', role: 'alert' }, errors.project)),
+            h('div', { className: 'upload-field' },
+              h('label', { htmlFor: 'meetingDate' }, 'Meeting date', h('span', { 'aria-hidden': true }, ' *')),
+              h('input', { id: 'meetingDate', name: 'meetingDate', type: 'date', required: true, defaultValue: today, max: today,
+                disabled: pending, suppressHydrationWarning: true, 'aria-invalid': Boolean(errors.date),
+                'aria-describedby': errors.date ? 'meeting-date-error' : undefined,
+                onChange: event => {
+                  if (errors.date && event.currentTarget.validity.valid) setErrors(previous => ({ ...previous, date: '' }));
+                } }),
+              errors.date && h('p', { id: 'meeting-date-error', className: 'upload-error', role: 'alert' }, errors.date)),
             h('div', { className: 'upload-field' },
               h('label', { htmlFor: 'transcriptFile' }, 'Transcript file', h('span', { 'aria-hidden': true }, ' *')),
               h('div', {

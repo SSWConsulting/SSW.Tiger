@@ -1,5 +1,6 @@
 const SSW_TENANT_ID = "ac2f7c34-b935-48e9-abdc-11e5d4fcb2b0";
 const SSW_EMAIL_DOMAINS = new Set(["ssw.com.au", "ssw.fr"]);
+const MAX_ATTEMPTS = 3;
 const DIRECTORY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function hasSswEmail(address) {
@@ -8,13 +9,26 @@ function hasSswEmail(address) {
   return Boolean(local && extra.length === 0 && SSW_EMAIL_DOMAINS.has(domain));
 }
 
+async function fetchWithRetry(url, options) {
+  for (let attempt = 1; ; attempt++) {
+    let response;
+    try {
+      response = await fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
+    } catch (error) {
+      if (attempt === MAX_ATTEMPTS) throw error;
+    }
+    const transient = !response || response.status === 429 || response.status >= 500;
+    if (!transient || attempt === MAX_ATTEMPTS) return response;
+    const retryAfterMs = Number(response?.headers.get("Retry-After")) * 1000;
+    const delayMs = retryAfterMs > 0 ? Math.min(retryAfterMs, 10_000) : 500 * attempt;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+}
+
 async function isSswAccount(token, userId) {
-  const response = await fetch(
+  const response = await fetchWithRetry(
     `https://graph.microsoft.com/v1.0/users/${userId}?$select=id,userType,accountEnabled,mail,userPrincipalName`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(5000),
-    },
+    { headers: { Authorization: `Bearer ${token}` } },
   );
   if (response.status === 404) return false;
   if (!response.ok) {

@@ -61,7 +61,7 @@ describe("Teams notification recipients", () => {
     [id(6)]: { mail: "fake@ssw.fr.example.com" },
   };
 
-  function configure(t, { failingId } = {}) {
+  function configure(t, { failingId, failures = Infinity } = {}) {
     const originalTenant = process.env.GRAPH_TENANT_ID;
     const { CONFIG: graphConfig } = require("./downloadTranscript");
     const originalGraphTenant = graphConfig.graphTenantId;
@@ -87,7 +87,7 @@ describe("Teams notification recipients", () => {
       }
       const userId = new URL(url).pathname.split("/").at(-1);
       lookedUp.push(userId);
-      if (userId === failingId) return new Response(null, { status: 429 });
+      if (userId === failingId && failures-- > 0) return new Response(null, { status: 429 });
       return accounts[userId]
         ? Response.json({ id: userId, userType: "Member", accountEnabled: true, ...accounts[userId] })
         : new Response(null, { status: 404 });
@@ -117,8 +117,6 @@ describe("Teams notification recipients", () => {
   it("does not post with unknown recipients or when Graph verification fails", async (t) => {
     const { sent } = configure(t, { failingId: id(9) });
     CONFIG.notificationType = "completed";
-    CONFIG.passwordProtected = true;
-    CONFIG.dashboardPassword = "test-password";
     assert.deepEqual(await sendViaLogicApp([{ userId: id(7) }]), {
       success: true, recipientCount: 0, skipped: true,
     });
@@ -126,6 +124,16 @@ describe("Teams notification recipients", () => {
       sendViaLogicApp([{ userId: id(1) }, { userId: id(9) }]),
       /Graph HTTP 429/,
     );
+    CONFIG.passwordProtected = true;
+    CONFIG.dashboardPassword = "test-password";
+    await assert.rejects(sendViaLogicApp([{ userId: id(7) }]), /no verified SSW recipients/);
     assert.deepEqual(sent, []);
+  });
+
+  it("retries a throttled Graph lookup before notifying everyone", async (t) => {
+    const { sent } = configure(t, { failingId: id(2), failures: 1 });
+    CONFIG.notificationType = "completed";
+    await sendViaLogicApp([{ userId: id(1) }, { userId: id(2) }]);
+    assert.deepEqual(sent[0].participants, [{ userId: id(1) }, { userId: id(2) }]);
   });
 });

@@ -3,16 +3,17 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { createTranscriptUploads } from '../src/transcriptUploads.js';
+import { createTranscriptUploads, projectSlug, readTranscriptUpload } from '../src/transcriptUploads.js';
 
 const require = createRequire(import.meta.url);
 const { buildJobEnv } = require('../../azure-function/src/functions/jobEnv.js');
 const { downloadUploadedTranscript } = require('../../processor/downloadUploadedTranscript.js');
+const { sanitizeId } = require('../../lib/sanitize.js');
 const { validateTranscriptFilename } = require('../../processor/projectSetup.js');
 
 const account = 'satigertest';
 const bytes = Buffer.from('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Staff>Hello</v>');
-const upload = { project: { slug: 'demo', displayName: 'Demo' }, bytes };
+const upload = { project: { slug: 'demo', displayName: 'Demo' }, meetingDate: '2026-11-03', bytes };
 const user = { id: 'staff-id' };
 const credential = { async getToken(scope) {
   assert.equal(scope, 'https://storage.azure.com/.default');
@@ -69,7 +70,7 @@ test('Portal upload queues a private Blob reference the processor can read', asy
   t.after(() => rm(dirname(downloaded.transcriptPath), { recursive: true, force: true }));
   assert.equal(downloaded.projectName, 'demo');
   assert.deepEqual(downloaded.vttInfo.taggedSpeakers, ['Staff']);
-  assert.match(validateTranscriptFilename(downloaded.transcriptPath).meetingId, /^2026-12-16-110000-[a-f0-9]{8}$/);
+  assert.match(validateTranscriptFilename(downloaded.transcriptPath).meetingId, /^2026-11-03-110000-[a-f0-9]{8}$/);
 });
 
 test('queue failure removes the Blob only after a definite rejection', async () => {
@@ -88,4 +89,45 @@ test('queue failure removes the Blob only after a definite rejection', async () 
   await assert.rejects(publish(async () => new Response(null, { status: 403 })), /403/);
   assert.equal(removed, 1);
   assert.deepEqual(outcomes, [false, false, false, true]);
+});
+
+test('uploads name projects the same way as Teams meetings', () => {
+  for (const name of ['R&D', "Adam's Project", 'SSW.YakShaver', 'SSW TV', 'Café / Bar', '- A -- B -', 'x'.repeat(100)]) {
+    assert.equal(projectSlug(name), sanitizeId(name));
+  }
+});
+
+test('an upload keeps the published name of an existing project', async () => {
+  const submitAs = async existing => {
+    let record;
+    const container = { getBlockBlobClient: () => ({ async upload() {} }) };
+    await createTranscriptUploads(account, credential, {
+      container, findProject: async slug => { assert.equal(slug, 'demo'); return existing; },
+      submissions: { async create(data) { record = data; } },
+      send: async () => new Response(null, { status: 201 }),
+    }).submit({ ...upload, project: { slug: 'demo', displayName: 'demo!!' } }, user);
+    return record.project.displayName;
+  };
+  assert.equal(await submitAs({ displayName: 'Demo' }), 'Demo');
+  assert.equal(await submitAs(undefined), 'demo!!');
+  // Without a published name the listing falls back to the slug, which is not worth keeping.
+  assert.equal(await submitAs({ displayName: 'demo' }), 'demo!!');
+});
+
+test('the meeting date is required, real and not in the future in Sydney', async () => {
+  const read = async meetingDate => {
+    const form = new FormData();
+    form.set('projectName', 'Demo');
+    if (meetingDate) form.set('meetingDate', meetingDate);
+    form.set('file', new File([bytes], 'meeting.vtt'));
+    const request = new Response(form);
+    const body = Buffer.from(await request.arrayBuffer());
+    return readTranscriptUpload({
+      headers: { 'content-type': request.headers.get('content-type') }, iterator: async function* () { yield body; },
+    }, new Date('2026-12-15T14:00:00Z'));
+  };
+  assert.equal((await read('2026-12-16')).meetingDate, '2026-12-16');
+  for (const invalid of [undefined, '2026-12-17', '2026-02-30', '2026-13-01', '16/12/2026']) {
+    await assert.rejects(read(invalid), { status: 400, message: /meeting date/ });
+  }
 });

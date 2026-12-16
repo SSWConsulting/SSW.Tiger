@@ -55,11 +55,14 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             azure-function/package-lock.json
             portal/package-lock.json
 
       - name: Install application dependencies
         run: |
+          # Portal upload tests also load the processor, which resolves its packages from the root.
+          npm ci
           npm ci --prefix azure-function
           npm ci --prefix portal
 

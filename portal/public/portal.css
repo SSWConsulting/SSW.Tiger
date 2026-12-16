@@ -106,7 +106,7 @@ h2 { font-size: 20px; }
 .upload-field { display: grid; gap: 8px; min-width: 0; }
 .upload-panel label { font-size: 13px; font-weight: 600; }
 .upload-panel label span { color: var(--accent); }
-.upload-panel input[type="text"] { width: 100%; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 4px; background: #fff; font: inherit; }
+.upload-panel input:is([type="text"], [type="date"]) { width: 100%; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 4px; background: #fff; font: inherit; }
 .upload-dropzone {
   display: grid; justify-items: center; align-content: center; gap: 8px; min-width: 0;
   padding: 24px; border: 1px dashed #bdbdbd; border-radius: var(--radius); background: #fafafa; text-align: center;
@@ -119,7 +119,7 @@ h2 { font-size: 20px; }
   background: transparent; color: inherit; font: inherit; font-weight: 500; cursor: pointer;
 }
 .upload-file-action:enabled:hover { background: #f0f0f0; }
-.upload-panel input[type="text"][aria-invalid="true"],
+.upload-panel input[aria-invalid="true"],
 .upload-dropzone[data-invalid="true"] { border-color: #a33131; }
 .upload-panel p { margin: 0; font-size: 14px; }
 .upload-submit { width: 100%; min-height: 54px; border: 0; cursor: pointer; font: inherit; font-weight: 600; }
