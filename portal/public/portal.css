@@ -88,13 +88,28 @@ h2 { font-size: 20px; }
 .button { display: inline-flex; justify-content: center; align-items: center; min-height: 44px; background: var(--accent); color: #fff; border-radius: 6px; padding: 10px 16px; text-decoration: none; font-size: 14px; font-weight: 600; line-height: 1.5; transition: background .15s; }
 .button:hover { background: var(--accent-hover); }
 .button:active { background: #a33131; }
-.upload-panel { max-width: 560px; padding: clamp(20px, 5vw, 32px); }
+.upload-panel { padding: clamp(20px, 5vw, 32px); }
 .upload-panel h2 { margin: 0; }
-.upload-panel form { display: grid; gap: 10px; }
+.upload-panel form { display: grid; gap: 18px; }
+.upload-field { display: grid; gap: 8px; min-width: 0; }
 .upload-panel label { font-size: 14px; font-weight: 600; }
-.upload-panel input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; font: inherit; }
-.upload-panel input + label { margin-top: 8px; }
+.upload-panel input[type="text"], .upload-file-picker { width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.upload-panel input[type="text"] { min-width: 0; padding: 10px 12px; font: inherit; }
+.upload-file-picker { position: relative; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 5px; }
+.upload-file-picker input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.upload-file-action {
+  display: inline-flex; flex-shrink: 0; align-items: center; min-height: 36px; padding: 0 12px;
+  border-radius: 5px; background: #fbeeee; color: #a33131; font-size: 14px; font-weight: 600;
+}
+.upload-file-name { min-width: 0; padding-inline-end: 8px; overflow: hidden; color: var(--muted); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.upload-file-picker:has(input:enabled:hover) .upload-file-action { background: #f5dddd; }
+.upload-file-picker:has(input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 4px; }
+.upload-file-picker:has(input:disabled) { opacity: .65; }
+.upload-file-picker input:disabled { cursor: wait; }
+.upload-panel input[type="text"][aria-invalid="true"],
+.upload-file-picker:has(input[aria-invalid="true"]) { border-color: #a33131; }
 .upload-panel p { margin: 0 0 8px; font-size: 14px; }
+.upload-field p { margin: 0; }
 .upload-panel h2 + p { margin: 8px 0 16px; }
 .upload-panel button { justify-self: start; border: 0; cursor: pointer; font-family: inherit; }
 .upload-panel button:disabled { cursor: wait; opacity: .65; }
