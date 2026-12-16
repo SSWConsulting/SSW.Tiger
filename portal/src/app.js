@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { isEmployee, safeReturnTo, reportName } from './config.js';
 import { listProjects } from './storage.js';
-import { escapeHtml, messagePage, projectPage, projectsPage, uploadPage } from './views.js';
+import { escapeHtml, messagePage, projectPage, projectsPage, submissionsPage, uploadPage } from './views.js';
 import { ReauthenticationRequired } from './auth.js';
 import { ApiAuthError } from './apiAuth.js';
 import { publicUser, UserAccessError } from './users.js';
@@ -48,7 +48,7 @@ async function formBody(req) {
   return new URLSearchParams(body);
 }
 
-export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, transcriptUploads, revision = 'development', logger = console, renderPage, serveAssets }) {
+export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, transcriptUploads, submissions, revision = 'development', logger = console, renderPage, serveAssets }) {
   const renewSession = async id => sessions.update(id, async session => {
     if (!validSession(session, config) || !session.refreshToken) throw new ReauthenticationRequired();
     if (session.accessTokenExpiresAt > Date.now() + 30000) return session;
@@ -193,9 +193,12 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       if (!session) throw new ReauthenticationRequired();
       session.user = user;
       if (url.pathname === '/api/v1/submissions') {
+        if (req.method === 'GET' && submissions) {
+          return json(res, 200, { submissions: await submissions.listByUser(user.id) });
+        }
         if (!transcriptUploads) return json(res, 404, { error: 'not_found' });
         if (req.method !== 'POST') {
-          res.setHeader('Allow', 'POST');
+          res.setHeader('Allow', submissions ? 'GET, POST' : 'POST');
           return json(res, 405, { error: 'method_not_allowed' });
         }
         if (req.headers.origin !== config.origin) return json(res, 403, { error: 'invalid_origin' });
@@ -205,7 +208,8 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         } catch (error) {
           if (error instanceof UploadError) return json(res, error.status, { error: { message: error.message } });
           logger.error('Portal transcript submission failed', errorDetails(error));
-          return json(res, 503, { error: { message: 'The upload could not be confirmed. Check All projects before trying again.' } });
+          const destination = submissions ? 'My submissions' : 'All projects';
+          return json(res, 503, { error: { message: `The upload could not be confirmed. Check ${destination} before trying again.` } });
         }
       }
       if (!['GET', 'HEAD'].includes(req.method)) {
@@ -215,14 +219,22 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         return json(res, 200, session.user);
       }
       if (url.pathname === '/_portal/upload-transcript' && transcriptUploads) {
-        if (renderPage) return await renderPage(req, res, { kind: 'upload', user });
-        return page(req, res, uploadPage(user));
+        const submissionsEnabled = Boolean(submissions);
+        if (renderPage) return await renderPage(req, res, { kind: 'upload', user, submissionsEnabled });
+        return page(req, res, uploadPage(user, submissionsEnabled));
+      }
+      if (url.pathname === '/_portal/submissions' && submissions) {
+        const items = await submissions.listByUser(user.id);
+        const uploadEnabled = Boolean(transcriptUploads);
+        if (renderPage) return await renderPage(req, res, { kind: 'submissions', user, items, uploadEnabled });
+        return page(req, res, submissionsPage(user, items, uploadEnabled));
       }
       if (url.pathname === '/' || url.pathname === '/index.html') {
         const projects = await listProjects(reports, undefined, meetings);
         const uploadEnabled = Boolean(transcriptUploads);
-        if (renderPage) return await renderPage(req, res, { kind: 'projects', projects, user, uploadEnabled });
-        return page(req, res, projectsPage(projects, user, uploadEnabled));
+        const submissionsEnabled = Boolean(submissions);
+        if (renderPage) return await renderPage(req, res, { kind: 'projects', projects, user, uploadEnabled, submissionsEnabled });
+        return page(req, res, projectsPage(projects, user, uploadEnabled, submissionsEnabled));
       }
       const name = reportName(url.pathname);
       if (!name) return html(res, 404, messagePage('Report not found', 'Return to All projects to find a meeting.'));

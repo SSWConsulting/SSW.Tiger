@@ -3,6 +3,7 @@ const { DefaultAzureCredential } = require("@azure/identity");
 const { ContainerAppsAPIClient } = require("@azure/arm-appcontainers");
 const crypto = require("crypto");
 const { buildJobEnv } = require("./jobEnv");
+const hostSettings = require("../../host.json");
 
 /**
  * Processes transcript notifications from the queue.
@@ -36,6 +37,34 @@ function structuredLog(context, level, message, data = {}) {
 // Module-level singletons for better performance
 let containerAppsClient = null;
 let azureCredential = null;
+let submissionsContainer = null;
+
+async function recordUnconfirmedStart(upload, context) {
+  const maxAttempts = Number(process.env.AzureFunctionsJobHost__extensions__queues__maxDequeueCount ??
+    hostSettings.extensions.queues.maxDequeueCount);
+  if (!(Number(context.triggerMetadata?.dequeueCount) >= maxAttempts)) return;
+  try {
+    if (!submissionsContainer) {
+      const { CosmosClient } = require("@azure/cosmos");
+      submissionsContainer = new CosmosClient({
+        endpoint: process.env.COSMOS_ENDPOINT,
+        aadCredentials: azureCredential || new DefaultAzureCredential(),
+      }).database(process.env.COSMOS_DATABASE || "tiger").container("submissions");
+    }
+    // An interrupted ARM response can still be followed by a running Job.
+    await submissionsContainer.item(upload.requestId, upload.project.slug).patch({
+      condition: "FROM c WHERE IS_DEFINED(c.ownerId) AND c.status = 'accepted'",
+      operations: [
+        { op: "set", path: "/status", value: "unconfirmed" },
+        { op: "set", path: "/updatedAt", value: new Date().toISOString() },
+      ],
+    });
+  } catch (error) {
+    if (![404, 412].includes(error.code)) {
+      structuredLog(context, "error", "Failed to record unconfirmed upload start", { requestId: upload.requestId, code: error.code });
+    }
+  }
+}
 
 /**
  * Simple in-memory deduplication cache.
@@ -224,15 +253,18 @@ app.storageQueue("ProcessTranscriptQueue", {
 
     if (upload) {
       const { source, project, requestId } = upload;
-      if (upload.schemaVersion !== 2 || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(requestId || "") ||
+      const validKey = typeof requestId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(requestId) &&
+        typeof project?.slug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(project.slug);
+      if (upload.schemaVersion !== 2 || !validKey ||
           !process.env.TRANSCRIPT_STORAGE_ACCOUNT || source?.storageAccount !== process.env.TRANSCRIPT_STORAGE_ACCOUNT ||
           source.containerName !== "transcript-submissions" || !/^\d{4}-\d{2}-\d{2}-\d{6}(?:-[a-f0-9]{8})?\.vtt$/.test(source.fileName || "") ||
           source.blobName !== `submissions/${requestId}/${source.fileName}` ||
-          typeof project?.slug !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(project.slug) ||
           typeof project.displayName !== "string" || !project.displayName.trim() || project.displayName.length > 100) {
+        if (validKey) await recordUnconfirmedStart(upload, context);
         throw new Error("Invalid uploaded transcript queue message");
       }
       if (!process.env.DASHBOARD_CONTAINER || process.env.DASHBOARD_CONTAINER === "$web") {
+        await recordUnconfirmedStart(upload, context);
         throw new Error("Uploading transcripts requires a private dashboard container");
       }
       structuredLog(context, "info", "Processing uploaded transcript", { requestId, submittedBy: upload.actor?.subject });
@@ -289,6 +321,7 @@ app.storageQueue("ProcessTranscriptQueue", {
     } catch (err) {
       // Remove from cache on failure to allow retry
       processedCache.delete(dedupKey);
+      if (upload) await recordUnconfirmedStart(upload, context);
       throw err;
     }
   },

@@ -2,11 +2,14 @@ import Head from 'next/head';
 import { createElement as h } from 'react';
 import { ProjectPage, ProjectsPage } from '../src/components.js';
 import { UploadPage } from '../src/uploadPage.js';
+import { SubmissionsPage } from '../src/submissionsPage.js';
 
-export default function PortalPage({ kind, projects, project, user, uploadEnabled }) {
-  const title = kind === 'project' ? project.displayName : kind === 'upload' ? 'Upload transcript' : 'All projects';
-  const content = kind === 'upload' ? h(UploadPage, { user })
-    : kind === 'project' ? h(ProjectPage, { project, user }) : h(ProjectsPage, { projects, user, uploadEnabled });
+export default function PortalPage({ kind, projects, project, user, uploadEnabled, submissionsEnabled, items }) {
+  const titles = { upload: 'Upload transcript', submissions: 'My submissions' };
+  const title = kind === 'project' ? project.displayName : titles[kind] || 'All projects';
+  const content = kind === 'upload' ? h(UploadPage, { user, submissionsEnabled })
+    : kind === 'submissions' ? h(SubmissionsPage, { user, items, uploadEnabled })
+    : kind === 'project' ? h(ProjectPage, { project, user }) : h(ProjectsPage, { projects, user, uploadEnabled, submissionsEnabled });
   return h('div', null,
     h(Head, null, h('title', null, `${title} | SSW TIGER`)),
     content);

@@ -4,6 +4,7 @@ import { CosmosClient } from '@azure/cosmos';
 import { DefaultAzureCredential, ManagedIdentityCredential } from '@azure/identity';
 import { UserStore } from './users.js';
 import { createTranscriptUploads } from './transcriptUploads.js';
+import { SubmissionStore } from './submissionStore.js';
 import { meetingStats, projectsFromBlobs } from './projects.js';
 
 export function createStorage(config) {
@@ -12,12 +13,14 @@ export function createStorage(config) {
     : new DefaultAzureCredential();
   const service = new BlobServiceClient(`https://${config.account}.blob.core.windows.net`, credential);
   const database = new CosmosClient({ endpoint: config.cosmosEndpoint, aadCredentials: credential }).database(config.cosmosDatabase);
+  const submissions = new SubmissionStore(database.container('submissions'));
   return {
     meetings: database.container(config.meetingContainer),
     reports: service.getContainerClient(config.container),
     sessions: new SessionStore(service.getContainerClient(config.sessionContainer)),
     users: new UserStore(database.container(config.userContainer), config.issuer),
-    transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential),
+    submissions,
+    transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential, { submissions }),
   };
 }
 

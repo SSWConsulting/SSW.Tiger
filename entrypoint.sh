@@ -90,8 +90,21 @@ stop_cancel_checker() {
     fi
 }
 
-# Cleanup on exit
-trap stop_cancel_checker EXIT
+update_upload_status() {
+    if [ "$TRANSCRIPT_SOURCE_TYPE" = "uploadedTranscript" ] && [ -n "$UPLOAD_REQUEST_ID" ]; then
+        node processor/updateSubmissionStatus.js "$@" || true
+    fi
+}
+
+finish_execution() {
+    local exit_code=$?
+    stop_cancel_checker
+    if [ "$exit_code" -ne 0 ]; then
+        update_upload_status failed "${UPLOAD_FAILURE_REASON:-Processing did not finish.}"
+    fi
+}
+
+trap finish_execution EXIT
 trap 'handle_termination TERM 143' TERM
 trap 'handle_termination INT 130' INT
 
@@ -142,6 +155,7 @@ run_pipeline() {
     # stderr flows through for real-time logs, stdout captured (JSON result)
     set +e
     if [ "$TRANSCRIPT_SOURCE_TYPE" = "uploadedTranscript" ]; then
+        UPLOAD_FAILURE_REASON="The transcript could not be read."
         DOWNLOAD_RESULT=$(node processor/downloadUploadedTranscript.js)
     else
         DOWNLOAD_RESULT=$(node processor/downloadTranscript.js)
@@ -244,6 +258,7 @@ run_pipeline() {
     # Step 3: Process transcript
     # stderr = logs (real-time), stdout = machine output (captured)
     log "info" "Processing transcript with Claude..."
+    UPLOAD_FAILURE_REASON="The meeting report could not be generated or published."
 
     PROCESSOR_RESULT_FILE=$(mktemp /tmp/tiger-processor-result.XXXXXX.json)
     export PROCESSOR_RESULT_PATH="$PROCESSOR_RESULT_FILE"
@@ -294,6 +309,7 @@ run_pipeline() {
     fi
 
     log "info" "Deployed: $DEPLOYED_URL"
+    update_upload_status completed "$DEPLOYED_URL"
 
     # Step 4: Send "completed" notification (if configured)
     if [ "$TRANSCRIPT_SOURCE_TYPE" != "uploadedTranscript" ] && [ -n "$LOGIC_APP_URL" ]; then
@@ -323,6 +339,7 @@ if [ "$TRANSCRIPT_SOURCE_TYPE" = "uploadedTranscript" ] || {
     [ -n "$GRAPH_MEETING_ID" ] && [ -n "$GRAPH_TRANSCRIPT_ID" ] && [ -n "$GRAPH_USER_ID" ];
 }; then
     # Azure mode: full pipeline
+    update_upload_status processing
     setup_claude_auth
     run_pipeline
 else

@@ -29,6 +29,7 @@ function buildJobEnv({
       { name: "TRANSCRIPT_SOURCE_TYPE", value: "uploadedTranscript" },
       { name: "TRANSCRIPT_STORAGE_ACCOUNT", value: upload.source.storageAccount },
       { name: "TRANSCRIPT_BLOB_NAME", value: upload.source.blobName },
+      { name: "UPLOAD_REQUEST_ID", value: upload.requestId },
       { name: "UPLOAD_FILENAME", value: upload.source.fileName },
       { name: "UPLOAD_PROJECT_NAME", value: upload.project.displayName },
       { name: "UPLOAD_PROJECT_SLUG", value: upload.project.slug },

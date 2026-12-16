@@ -27,14 +27,18 @@ test('Portal upload queues a private Blob reference the processor can read', asy
     stored = { name, buffer };
   } }; } };
   let message;
+  let record;
   const uploads = createTranscriptUploads(account, credential, {
     container, now: () => new Date('2026-12-16T00:00:00Z'),
+    submissions: { async create(data) { record = data; } },
     async send(url, { method, headers, body }) {
       assert.equal(url, `https://${account}.queue.core.windows.net/transcript-notifications/messages`);
       assert.equal(method, 'POST');
       assert.equal(headers.Authorization, 'Bearer fake-token');
       message = JSON.parse(Buffer.from(body.match(/<MessageText>([^<]+)/)[1], 'base64').toString('utf8'));
       assert.equal(message.source.blobName, stored.name);
+      assert.equal(record.requestId, message.requestId);
+      assert.equal(record.ownerId, message.actor.subject);
       return new Response(null, { status: 201 });
     },
   });
@@ -46,6 +50,7 @@ test('Portal upload queues a private Blob reference the processor can read', asy
 
   const env = Object.fromEntries(buildJobEnv({ upload: message, env: { DASHBOARD_CONTAINER: 'reports' } })
     .map(({ name, value }) => [name, value]));
+  assert.equal(env.UPLOAD_REQUEST_ID, record.requestId);
   const downloaded = await downloadUploadedTranscript({ env, service: { getContainerClient(name) {
     assert.equal(name, 'transcript-submissions');
     return { getBlockBlobClient(name) {
@@ -69,13 +74,18 @@ test('Portal upload queues a private Blob reference the processor can read', asy
 
 test('queue failure removes the Blob only after a definite rejection', async () => {
   let removed = 0;
+  const outcomes = [];
   const container = { getBlockBlobClient() {
     return { async upload() {}, async deleteIfExists() { removed++; } };
   } };
-  const publish = send => createTranscriptUploads(account, credential, { container, send }).submit(upload, user);
+  const submissions = { async create() {}, async recordQueueFailure(id, project, rejected) { outcomes.push(rejected); } };
+  const publish = send => createTranscriptUploads(account, credential, { container, send, submissions }).submit(upload, user);
   await assert.rejects(publish(async () => { throw new Error('timeout'); }), /timeout/);
+  await assert.rejects(publish(async () => new Response(null, { status: 408 })), /408/);
   await assert.rejects(publish(async () => new Response(null, { status: 503 })), /503/);
   assert.equal(removed, 0);
+  assert.deepEqual(outcomes, [false, false, false]);
   await assert.rejects(publish(async () => new Response(null, { status: 403 })), /403/);
   assert.equal(removed, 1);
+  assert.deepEqual(outcomes, [false, false, false, true]);
 });

@@ -55,12 +55,14 @@ function ProjectCard({ project, index }) {
     h('ul', { className: 'meetings' }, ...project.meetings.slice(0, RECENT_MEETINGS).map(meeting => h(MeetingRow, { key: meeting.id, project: project.project, meeting, home: true }))));
 }
 
-export function ProjectsPage({ projects, user, uploadEnabled }) {
+export function ProjectsPage({ projects, user, uploadEnabled, submissionsEnabled }) {
   return h(PortalLayout, { user },
     h('div', { className: 'heading projects-heading' }, h('div', null,
       h('div', { className: 'title-row' }, h('h1', null, 'All projects'), projects.length > 0 && h('span', { className: 'count' }, projects.length)),
       projects.length > 0 && h('p', null, 'The latest meeting reports from each project.')),
-    uploadEnabled && h('a', { className: 'button', href: '/_portal/upload-transcript' }, 'Upload transcript')),
+    h('div', { className: 'portal-actions' },
+      submissionsEnabled && h('a', { className: 'secondary-button', href: '/_portal/submissions' }, 'My submissions'),
+      uploadEnabled && h('a', { className: 'button', href: '/_portal/upload-transcript' }, 'Upload transcript'))),
     projects.length > 0
       ? h('section', { 'aria-label': 'Projects', className: 'project-grid' }, ...projects.map((project, index) => h(ProjectCard, { key: project.project, project, index })))
       : h('section', { 'aria-label': 'Projects', className: 'empty' }, h('span', { className: 'empty-icon' }, h(Icon)),

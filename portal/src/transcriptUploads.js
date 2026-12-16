@@ -76,7 +76,7 @@ function canonicalFileName(now, requestId) {
 
 export function createTranscriptUploads(account, credential, {
   container = new BlobServiceClient(`https://${account}.blob.core.windows.net`, credential).getContainerClient(CONTAINER),
-  send = fetch, now = () => new Date(), id = randomUUID,
+  send = fetch, now = () => new Date(), id = randomUUID, submissions,
 } = {}) {
   return {
     async submit({ project, bytes }, user) {
@@ -95,17 +95,38 @@ export function createTranscriptUploads(account, credential, {
         conditions: { ifNoneMatch: '*' }, blobHTTPHeaders: { blobContentType: 'text/vtt; charset=utf-8' },
       });
 
-      // 队列触发器使用 Base64 解码。发送超时时保留原文件，队列可能已收到消息。
+      try {
+        await submissions?.create({ requestId, ownerId: user.id, project, submittedAt: message.submittedAt });
+      } catch (error) {
+        await blob.deleteIfExists().catch(() => {});
+        throw error;
+      }
+
+      // Preserve the record and Blob when delivery is uncertain.
+      async function recordQueueFailure(rejected) {
+        const cleanup = [submissions?.recordQueueFailure(requestId, project.slug, rejected)];
+        if (rejected) cleanup.push(blob.deleteIfExists());
+        for (const result of await Promise.allSettled(cleanup)) {
+          if (result.status === 'rejected') console.error('Transcript queue recovery failed', { requestId, code: result.reason?.code });
+        }
+      }
+
       const encoded = Buffer.from(JSON.stringify(message)).toString('base64');
-      const response = await send(`https://${account}.queue.core.windows.net/transcript-notifications/messages`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
-        headers: { Authorization: `Bearer ${token.token}`, 'x-ms-version': '2023-11-03',
-          'x-ms-date': new Date().toUTCString(), 'x-ms-client-request-id': requestId, 'Content-Type': 'application/xml' },
-        body: `<QueueMessage><MessageText>${encoded}</MessageText></QueueMessage>`,
-      });
-      await response.body?.cancel();
+      let response;
+      try {
+        response = await send(`https://${account}.queue.core.windows.net/transcript-notifications/messages`, {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+          headers: { Authorization: `Bearer ${token.token}`, 'x-ms-version': '2023-11-03',
+            'x-ms-date': new Date().toUTCString(), 'x-ms-client-request-id': requestId, 'Content-Type': 'application/xml' },
+          body: `<QueueMessage><MessageText>${encoded}</MessageText></QueueMessage>`,
+        });
+      } catch (error) {
+        await recordQueueFailure(false);
+        throw error;
+      }
+      await response.body?.cancel().catch(() => {});
       if (response.status !== 201) {
-        if (response.status >= 400 && response.status < 500) await blob.deleteIfExists();
+        await recordQueueFailure(response.status >= 400 && response.status < 500 && response.status !== 408);
         throw new Error(`Queue rejected transcript upload (${response.status})`);
       }
       return { requestId, status: 'accepted' };

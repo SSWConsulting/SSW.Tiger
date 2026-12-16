@@ -6,6 +6,7 @@ import { loadConfig } from '../src/config.js';
 import { createNextRenderer } from '../src/nextRenderer.js';
 import { UserStore } from '../src/users.js';
 import { SessionStore } from '../src/storage.js';
+import { SubmissionStore } from '../src/submissionStore.js';
 import { memoryContainer, memoryUsers, serve } from './helpers.js';
 
 // Uses the real built Next.js app with in-memory storage to cover the framework/authorization boundary.
@@ -30,12 +31,25 @@ test('production Next.js pages preserve access checks, report passthrough and pr
       return { contentType: 'text/html', readableStreamBody: Readable.from([reportBody]) };
     } }; },
   };
+  const records = [{ requestId: 'another-upload', ownerId: 'another-user', displayName: 'Private submission', status: 'accepted' }];
+  const submissions = new SubmissionStore({ items: {
+    async create(record) { records.push(record); },
+    query({ query, parameters }) {
+      assert.match(query, /c\.ownerId = @ownerId/);
+      return { async fetchAll() {
+        return { resources: records.filter(row => row.ownerId === parameters[0].value).map(({ ownerId, ...row }) => row) };
+      } };
+    },
+  } });
   let submitted;
   const transcriptUploads = { async submit(upload, actor) {
     submitted = { upload, actor };
+    await submissions.create({
+      requestId: 'upload-1', ownerId: actor.id, project: upload.project, submittedAt: new Date().toISOString(),
+    });
     return { requestId: 'upload-1', status: 'accepted' };
   } };
-  const request = await serve(t, createHandler({ config, users, sessions, reports, transcriptUploads, ...renderer }));
+  const request = await serve(t, createHandler({ config, users, sessions, reports, transcriptUploads, submissions, ...renderer }));
   for (const path of ['/', '/demo/', '/demo/index.html', '/_next/data/arbitrary/index.json']) {
     assert.equal((await request(path)).status, 302);
   }
@@ -60,6 +74,9 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal((await request(asset, { headers: { Host: 'evil.test' } })).status, 421);
   assert.equal(await (await request('/demo/2026-10-28-100000/', { headers })).text(), reportBody);
   assert.match(rootHtml, /href="\/_portal\/upload-transcript"[^>]*>Upload transcript/);
+  assert.match(rootHtml, /href="\/_portal\/submissions"[^>]*>My submissions/);
+  assert.equal((await request('/_portal/submissions')).status, 302);
+  assert.equal((await request('/api/v1/submissions')).status, 401);
   const uploadPage = await request('/_portal/upload-transcript', { headers });
   assert.equal(uploadPage.status, 200);
   assert.match(await uploadPage.text(), /accept="\.vtt"/);
@@ -88,6 +105,18 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal(submitted.upload.project.slug, 'demo-project');
   assert.equal(submitted.upload.bytes.toString(), vtt);
   assert.equal(submitted.actor.id, user.id);
+  const history = await request('/_portal/submissions', { headers });
+  assert.equal(history.status, 200);
+  const historyHtml = await history.text();
+  assert.match(historyHtml, /My submissions/);
+  assert.match(historyHtml, /submission-upload-1.*Queued/);
+  assert.doesNotMatch(historyHtml, /Private submission/);
+  records[1].status = 'completed';
+  records[1].dashboardPath = '/demo-project/2026-12-16-110000-1234abcd/';
+  const list = await request('/api/v1/submissions?ownerId=another-user', { headers });
+  assert.equal(list.status, 200);
+  assert.deepEqual((await list.json()).submissions.map(item => [item.requestId, item.status, item.dashboardPath]),
+    [['upload-1', 'completed', '/demo-project/2026-12-16-110000-1234abcd/']]);
   const legacy = await request('/demo/?tab=all', { headers: { Host: 'dashboards.sswtiger.com' } });
   assert.equal(legacy.status, 308);
   assert.equal(legacy.headers.get('location'), 'https://portal.test/demo/?tab=all');
@@ -95,5 +124,6 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   container.documents.set(user.id, { ...document, isActive: false });
   assert.equal((await request('/', { headers })).status, 403);
   assert.equal((await request('/demo/', { headers })).status, 403);
+  assert.equal((await request('/api/v1/submissions', { headers })).status, 403);
   assert.equal((await submit({ ...headers, Origin: config.origin })).status, 403);
 });
