@@ -1,41 +1,35 @@
 name: Deploy Portal
 
-# Manual release of the TIGER Portal (portal/) to App Service, wrapping scripts/portal-release.mjs:
-# test -> preflight -> package -> async zip deploy -> revision + auth smoke checks.
-#
-#   test    -> app-tiger-portal-test     https://portal-test.sswtiger.com  (IdentityServer staging)
-#   staging -> app-tiger-portal-staging  https://portal.sswtiger.com       (identity.ssw.com.au, production users)
-#
-# Both Portal apps live in the resource group the infra/*.bicepparam files deploy to. Optional repository
-# variables override it: PORTAL_RESOURCE_GROUP_TEST, PORTAL_RESOURCE_GROUP_STAGING and
-# PORTAL_SHARED_PLAN_RESOURCE_GROUP (when plan-tiger-portal-test lives in another resource group).
-# Uses the same AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID OIDC secrets as the Function deploy;
-# that identity needs Website Contributor (or equivalent) on both Portal apps.
+# 一次手动发布同一提交的处理器、Function 和 Portal。staging 对应正式用户。
 
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: Portal environment
+        description: TIGER environment
         type: choice
         options: [test, staging]
         default: test
 
 concurrency:
-  group: deploy-portal-${{ inputs.target }}
+  group: deploy-tiger-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
+      packages: write
     env:
       TARGET: ${{ inputs.target }}
       OPERATION: deploy
       REVISION: ${{ github.sha }}
+      JOB_NAME: job-tiger-${{ inputs.target }}
+      FUNCTION_APP_NAME: func-tiger-${{ inputs.target }}
+      TIGER_RESOURCE_GROUP: SSW.Transcript-Intelligence-Group-Event-Reasoning.Dev
       PORTAL_APP_NAME: app-tiger-portal-${{ inputs.target }}
       PORTAL_ORIGIN: ${{ inputs.target == 'staging' && 'https://portal.sswtiger.com' || 'https://portal-test.sswtiger.com' }}
       OIDC_ISSUER: ${{ inputs.target == 'staging' && 'https://identity.ssw.com.au' || 'https://app-ssw-ident-staging-api.azurewebsites.net' }}
@@ -52,21 +46,40 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: portal/package-lock.json
+          cache-dependency-path: |
+            azure-function/package-lock.json
+            portal/package-lock.json
 
-      - name: Install Portal dependencies
-        run: npm ci --prefix portal
-
-      - name: Test Portal and release scripts
+      - name: Install application dependencies
         run: |
+          npm ci --prefix azure-function
+          npm ci --prefix portal
+
+      - name: Test Function, Portal and release scripts
+        run: |
+          node --test azure-function/src/functions/*.test.js
           npm test --prefix portal
           node --test scripts/portal-release.test.mjs
+
+      - name: Check Azure deployment credentials
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          for setting in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID; do
+            if [[ -z "${!setting}" ]]; then
+              echo "::error::Missing Actions secret: $setting"
+              exit 1
+            fi
+          done
 
       - name: Azure login
         uses: azure/login@v2
@@ -75,22 +88,110 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Preflight target app
+      - name: Preflight Function, Container Job and Portal
         run: |
-          dir="$RUNNER_TEMP/preflight"
-          mkdir -p "$dir"
-          scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$PORTAL_RESOURCE_GROUP" --name "$PORTAL_APP_NAME")
-          az webapp show "${scope[@]}" -o json > "$dir/portal-app.json"
-          az webapp config show "${scope[@]}" -o json > "$dir/portal-runtime.json"
-          # App settings stay on disk for validation only; the script reports setting names, never values.
-          az webapp config appsettings list "${scope[@]}" -o json > "$dir/portal-settings.json"
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/tiger-preflight.XXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$TIGER_RESOURCE_GROUP")
+          portal_scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$PORTAL_RESOURCE_GROUP" --name "$PORTAL_APP_NAME")
+
+          # 从 ARM 读取计划 ID，避免 Azure CLI 不同版本使用不同字段名。
+          az resource show "${portal_scope[@]}" --resource-type Microsoft.Web/sites \
+            --query '{name:name,identity:identity,serverFarmId:properties.serverFarmId}' -o json > "$dir/portal-app.json"
+          az webapp config show "${portal_scope[@]}" -o json > "$dir/portal-runtime.json"
+          az webapp config appsettings list "${portal_scope[@]}" -o json > "$dir/portal-settings.json"
           node scripts/portal-release.mjs preflight "$dir"
-          rm -rf "$dir"
+
+          az functionapp config appsettings list "${scope[@]}" --name "$FUNCTION_APP_NAME" \
+            --query "[?name=='SUBSCRIPTION_ID' || name=='CONTAINER_APP_JOB_NAME' || name=='CONTAINER_APP_JOB_RESOURCE_GROUP']" \
+            -o json > "$dir/function-settings.json"
+          az containerapp job show "${scope[@]}" --name "$JOB_NAME" \
+            --query 'properties.template.containers[].name' -o json > "$dir/job-containers.json"
+          node - "$dir" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { readFileSync } = require('node:fs');
+          const dir = process.argv[2];
+          const read = name => JSON.parse(readFileSync(dir + '/' + name + '.json', 'utf8'));
+          const functionSettings = Object.fromEntries(read('function-settings').map(({ name, value }) => [name, value]));
+          const expected = {
+            SUBSCRIPTION_ID: process.env.AZURE_SUBSCRIPTION_ID,
+            CONTAINER_APP_JOB_NAME: process.env.JOB_NAME,
+            CONTAINER_APP_JOB_RESOURCE_GROUP: process.env.TIGER_RESOURCE_GROUP,
+          };
+          for (const [name, value] of Object.entries(expected)) {
+            assert.ok(functionSettings[name]?.toLowerCase() === value.toLowerCase(), 'Function setting mismatch: ' + name);
+          }
+          assert.ok(read('job-containers').includes('tiger-processor'), 'Container Job is missing tiger-processor');
+          NODE
 
       - name: Package Portal source
         run: |
           node scripts/portal-release.mjs package "$RUNNER_TEMP/portal-src"
           (cd "$RUNNER_TEMP/portal-src" && zip -qr "$RUNNER_TEMP/portal.zip" .)
 
-      - name: Deploy and verify
+      - name: Set processor image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tiger-processor" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push processor for this release
+        id: processor
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.name }}:release-${{ inputs.target }}-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy processor image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.processor.outputs.digest }}
+        run: |
+          scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$TIGER_RESOURCE_GROUP")
+          if [[ ! "$IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The processor build did not return an image digest"
+            exit 1
+          fi
+          az containerapp job update "${scope[@]}" --name "$JOB_NAME" \
+            --container-name tiger-processor --image "$IMAGE" --output none
+
+      - name: Deploy Azure Function
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ env.FUNCTION_APP_NAME }}
+          package: azure-function
+
+      - name: Switch Function to the released processor and verify
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.processor.outputs.digest }}
+        run: |
+          scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$TIGER_RESOURCE_GROUP")
+          job_image="$(az containerapp job show "${scope[@]}" --name "$JOB_NAME" \
+            --query "properties.template.containers[?name=='tiger-processor'].image | [0]" -o tsv)"
+          if [[ "$job_image" != "$IMAGE" ]]; then
+            echo "::error::Container Job does not point to the release image"
+            exit 1
+          fi
+          # Function 发布成功后，再切换队列执行时使用的镜像覆盖值。
+          az functionapp config appsettings set "${scope[@]}" --name "$FUNCTION_APP_NAME" \
+            --settings "CONTAINER_APP_JOB_IMAGE=$IMAGE" --output none
+          function_image="$(az functionapp config appsettings list "${scope[@]}" --name "$FUNCTION_APP_NAME" \
+            --query "[?name=='CONTAINER_APP_JOB_IMAGE'].value | [0]" -o tsv)"
+          [[ "$function_image" == "$IMAGE" ]] || {
+            echo "::error::Function does not point to the release image"
+            exit 1
+          }
+
+      - name: Deploy and verify Portal
         run: node scripts/portal-release.mjs deploy "$RUNNER_TEMP/portal.zip"
