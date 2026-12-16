@@ -1,6 +1,6 @@
 name: Deploy Portal
 
-# 一次手动发布同一提交的处理器、Function 和 Portal。staging 对应正式用户。
+# Manually releases the processor, Function and Portal from one commit. staging serves real users.
 
 on:
   workflow_dispatch:
@@ -96,7 +96,7 @@ jobs:
           scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$TIGER_RESOURCE_GROUP")
           portal_scope=(--subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$PORTAL_RESOURCE_GROUP" --name "$PORTAL_APP_NAME")
 
-          # 从 ARM 读取计划 ID，避免 Azure CLI 不同版本使用不同字段名。
+          # Read the plan ID from ARM because its field name varies between Azure CLI versions.
           az resource show "${portal_scope[@]}" --resource-type Microsoft.Web/sites \
             --query '{name:name,identity:identity,serverFarmId:properties.serverFarmId}' -o json > "$dir/portal-app.json"
           az webapp config show "${portal_scope[@]}" -o json > "$dir/portal-runtime.json"
@@ -183,7 +183,7 @@ jobs:
             echo "::error::Container Job does not point to the release image"
             exit 1
           fi
-          # Function 发布成功后，再切换队列执行时使用的镜像覆盖值。
+          # Only after the Function deploys, switch the image override used by queued runs.
           az functionapp config appsettings set "${scope[@]}" --name "$FUNCTION_APP_NAME" \
             --settings "CONTAINER_APP_JOB_IMAGE=$IMAGE" --output none
           function_image="$(az functionapp config appsettings list "${scope[@]}" --name "$FUNCTION_APP_NAME" \
