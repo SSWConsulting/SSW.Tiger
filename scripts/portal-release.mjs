@@ -88,7 +88,8 @@ export function releaseConfig(env) {
     storage: `satiger${target}web`, cosmos: `cosmos-tiger-${target}`,
     plan: 'plan-tiger-portal-test',
     planResourceGroup: env.PORTAL_SHARED_PLAN_RESOURCE_GROUP || env.PORTAL_RESOURCE_GROUP,
-    legacyHosts: env.PORTAL_LEGACY_HOSTS || (target === 'test' ? 'dashboards-test.sswtiger.com' : 'dashboards.sswtiger.com'),
+    // The staging Portal does not handle legacy hosts, so its setting is empty.
+    legacyHosts: env.PORTAL_LEGACY_HOSTS || (target === 'test' ? 'dashboards-test.sswtiger.com' : ''),
     manageRoles: manageRoles === 'true',
   };
 }
