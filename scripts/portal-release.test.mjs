@@ -42,11 +42,14 @@ test('preflight refuses wrong storage, shared plan, runtime or build configurati
   const values = { PORTAL_ORIGIN: config.origin, OIDC_ISSUER: config.issuer, OIDC_CLIENT_ID: 'ssw-tiger-portal',
     OIDC_API_AUDIENCE: 'tiger', DASHBOARD_STORAGE_ACCOUNT: config.storage, DASHBOARD_CONTAINER: 'reports',
     COSMOS_DATABASE: 'tiger', COSMOS_ENDPOINT: 'https://cosmos-tiger-test.documents.azure.com:443/',
+    KEY_VAULT_URL: 'https://kv-tiger-test.vault.azure.net',
     PORTAL_USER_CONTAINER: 'users', PORTAL_SESSION_CONTAINER: 'portal-sessions', PORTAL_LEGACY_HOSTS: config.legacyHosts,
     AZURE_CLIENT_ID: 'runtime-identity', SCM_DO_BUILD_DURING_DEPLOYMENT: 'true' };
   const settings = values => Object.entries(values).map(([name, value]) => ({ name, value }));
   validateRuntime(config, app, runtime, settings(values));
   for (const changes of [{ DASHBOARD_STORAGE_ACCOUNT: 'satigerstagingweb' }, { DASHBOARD_CONTAINER: '$web' },
+    { KEY_VAULT_URL: '' }, { KEY_VAULT_URL: 'https://kv-tiger-staging.vault.azure.net' },
+    { KEY_VAULT_URL: 'https://kv-tiger-test.vault.azure.net/invalid-path' },
     { SCM_DO_BUILD_DURING_DEPLOYMENT: 'false' }, { WEBSITE_RUN_FROM_PACKAGE: '1' }, { AZURE_CLIENT_ID: 'deployer' }]) {
     assert.throws(() => validateRuntime(config, app, runtime, settings({ ...values, ...changes })));
   }

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { createHandler } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
@@ -7,6 +8,8 @@ import { createNextRenderer } from '../src/nextRenderer.js';
 import { UserStore } from '../src/users.js';
 import { SessionStore } from '../src/storage.js';
 import { SubmissionStore } from '../src/submissionStore.js';
+import { createSubmissionPasswordReader } from '../src/submissionPasswords.js';
+import passwordEncryption from '../../lib/keyVaultPasswords.js';
 import { memoryContainer, memoryUsers, serve } from './helpers.js';
 
 // Uses the real built Next.js app with in-memory storage to cover the framework/authorization boundary.
@@ -31,7 +34,11 @@ test('production Next.js pages preserve access checks, report passthrough and pr
       return { contentType: 'text/html', readableStreamBody: Readable.from([reportBody]) };
     } }; },
   };
-  const records = [{ requestId: 'another-upload', ownerId: 'another-user', displayName: 'Private submission', status: 'accepted' }];
+  const otherUser = await users.register({ sub: 'other', email: 'other@ssw.com.au', email_verified: true });
+  const otherSession = await sessions.create('session', { issuer: config.issuer, user: otherUser,
+    refreshToken: 'other-refresh', accessTokenExpiresAt: Date.now() + 3600000 }, 600);
+  const otherHeaders = { Cookie: `__Host-tiger_session=${otherSession}` };
+  const records = [{ requestId: 'another-upload', ownerId: otherUser.id, displayName: 'Private submission', status: 'accepted' }];
   const submissions = new SubmissionStore({ items: {
     async create(record) { records.push(record); },
     query({ query, parameters }) {
@@ -41,6 +48,32 @@ test('production Next.js pages preserve access checks, report passthrough and pr
       } };
     },
   } });
+  const key = randomBytes(32);
+  const meetingId = '2026-12-16-110000-1234abcd';
+  const keyInfo = { key, keySecretName: 'tiger-password-encryption-key', keyVersion: 'fixture-version' };
+  let currentPassword = 'UPLOAD-PASS-1111';
+  let failKeyRead = false;
+  let passwordEnabled = true;
+  const passwordReads = [];
+  const readSubmissionPassword = createSubmissionPasswordReader({
+    item(documentId, projectName) {
+      passwordReads.push([documentId, projectName]);
+      return { async read() {
+        assert.equal(documentId, `meetingSecurity-demo-project-${meetingId}`);
+        assert.equal(projectName, 'demo-project');
+        if (!passwordEnabled) return { statusCode: 404 };
+        return { resource: { type: 'meetingSecurity', projectName, meetingId, passwordEnabled,
+          passwordEncryption: passwordEncryption.encryptDashboardPassword(currentPassword, keyInfo) } };
+      } };
+    },
+  }, {
+    async getSecret(name, { version }) {
+      assert.equal(name, keyInfo.keySecretName);
+      assert.equal(version, keyInfo.keyVersion);
+      if (failKeyRead) throw new Error('Key Vault unavailable');
+      return { value: key.toString('base64') };
+    },
+  });
   let submitted;
   const transcriptUploads = { async submit(upload, actor) {
     submitted = { upload, actor };
@@ -49,7 +82,8 @@ test('production Next.js pages preserve access checks, report passthrough and pr
     });
     return { requestId: 'upload-1', status: 'accepted' };
   } };
-  const request = await serve(t, createHandler({ config, users, sessions, reports, transcriptUploads, submissions, ...renderer }));
+  const request = await serve(t, createHandler({ config, users, sessions, reports, transcriptUploads, submissions,
+    readSubmissionPassword, ...renderer }));
   for (const path of ['/', '/demo/', '/demo/index.html', '/_next/data/arbitrary/index.json']) {
     assert.equal((await request(path)).status, 302);
   }
@@ -111,12 +145,53 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.match(historyHtml, /My submissions/);
   assert.match(historyHtml, /submission-upload-1.*Queued/);
   assert.doesNotMatch(historyHtml, /Private submission/);
+  assert.equal(passwordReads.length, 0);
   records[1].status = 'completed';
-  records[1].dashboardPath = '/demo-project/2026-12-16-110000-1234abcd/';
+  records[1].passwordProtected = true;
+  records[1].dashboardPath = `/demo-project/${meetingId}/`;
   const list = await request('/api/v1/submissions?ownerId=another-user', { headers });
   assert.equal(list.status, 200);
-  assert.deepEqual((await list.json()).submissions.map(item => [item.requestId, item.status, item.dashboardPath]),
-    [['upload-1', 'completed', '/demo-project/2026-12-16-110000-1234abcd/']]);
+  const [listed] = (await list.json()).submissions;
+  assert.deepEqual([listed.requestId, listed.status, listed.dashboardPath], ['upload-1', 'completed', records[1].dashboardPath]);
+  assert.equal('dashboardPassword' in listed, false);
+  const refreshHeaders = { Accept: 'application/json' };
+  assert.equal((await request('/_portal/submissions', { headers: refreshHeaders })).status, 401);
+  const otherPage = await request(`/_portal/submissions?ownerId=${user.id}`, { headers: otherHeaders });
+  assert.doesNotMatch(await otherPage.text(), /UPLOAD-PASS-1111|submission-upload-1/);
+  const otherRefresh = await request(`/_portal/submissions?ownerId=${user.id}`, { headers: { ...otherHeaders, ...refreshHeaders } });
+  assert.deepEqual((await otherRefresh.json()).submissions.map(item => item.requestId), ['another-upload']);
+  assert.equal(passwordReads.length, 0);
+
+  const refreshed = await request('/_portal/submissions', { headers: { ...headers, ...refreshHeaders } });
+  assert.match(refreshed.headers.get('cache-control'), /private.*no-store/);
+  assert.equal((await refreshed.json()).submissions[0].dashboardPassword, currentPassword);
+  const readyPage = await request('/_portal/submissions', { headers });
+  assert.match(readyPage.headers.get('cache-control'), /private.*no-store/);
+  assert.match(await readyPage.text(), /Password: <code>UPLOAD-PASS-1111<\/code>/);
+
+  currentPassword = 'UPLOAD-PASS-2222';
+  const rotated = await (await request('/_portal/submissions', { headers })).text();
+  assert.match(rotated, /Password: <code>UPLOAD-PASS-2222<\/code>/);
+  assert.doesNotMatch(rotated, /UPLOAD-PASS-1111/);
+  assert.equal('dashboardPassword' in records[1], false);
+
+  failKeyRead = true;
+  const failedRead = await (await request('/_portal/submissions', { headers })).text();
+  assert.match(failedRead, /Contact the TIGER owner for the password/);
+  assert.match(failedRead, /Open dashboard/);
+  assert.doesNotMatch(failedRead, /UPLOAD-PASS-2222/);
+
+  records[1].passwordProtected = false;
+  failKeyRead = false;
+  passwordEnabled = false;
+  const publicReport = await (await request('/_portal/submissions', { headers })).text();
+  assert.doesNotMatch(publicReport, /UPLOAD-PASS-2222|Contact the TIGER owner/);
+  passwordEnabled = true;
+  const protectedLater = await (await request('/_portal/submissions', { headers })).text();
+  assert.match(protectedLater, /Password: <code>UPLOAD-PASS-2222<\/code>/);
+  failKeyRead = true;
+  const protectedLaterFailedRead = await (await request('/_portal/submissions', { headers })).text();
+  assert.match(protectedLaterFailedRead, /Contact the TIGER owner for the password/);
   const legacy = await request('/demo/?tab=all', { headers: { Host: 'dashboards.sswtiger.com' } });
   assert.equal(legacy.status, 308);
   assert.equal(legacy.headers.get('location'), 'https://portal.test/demo/?tab=all');

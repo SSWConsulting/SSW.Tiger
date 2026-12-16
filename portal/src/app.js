@@ -48,7 +48,7 @@ async function formBody(req) {
   return new URLSearchParams(body);
 }
 
-export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, transcriptUploads, submissions, revision = 'development', logger = console, renderPage, serveAssets }) {
+export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, transcriptUploads, submissions, readSubmissionPassword, revision = 'development', logger = console, renderPage, serveAssets }) {
   const renewSession = async id => sessions.update(id, async session => {
     if (!validSession(session, config) || !session.refreshToken) throw new ReauthenticationRequired();
     if (session.accessTokenExpiresAt > Date.now() + 30000) return session;
@@ -67,6 +67,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
     return session;
   };
   return async (req, res) => {
+    let jsonResponse = req.url?.startsWith('/api/');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
@@ -83,6 +84,8 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (host !== config.host) return html(res, 421, messagePage('Unknown host', 'Use the configured TIGER Portal address.'));
       const url = new URL(req.url, config.origin);
+      const submissionsPageRefresh = url.pathname === '/_portal/submissions' && req.headers.accept === 'application/json';
+      jsonResponse ||= submissionsPageRefresh;
       if (serveAssets && url.pathname.startsWith('/_next/static/') && ['GET', 'HEAD'].includes(req.method)) {
         // Hand Next.js the normalized path that was checked, not raw dot segments that could resolve elsewhere.
         req.url = url.pathname + url.search;
@@ -183,7 +186,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         return redirect(res, target, req.method === 'POST' ? 303 : 302);
       }
       if (!validSession(session, config)) {
-        if (url.pathname.startsWith('/api/')) {
+        if (jsonResponse || url.pathname.startsWith('/api/')) {
           res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{"error":"sign_in_required"}');
         }
         return redirect(res, `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(req.url))}`);
@@ -224,7 +227,11 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         return page(req, res, uploadPage(user, submissionsEnabled));
       }
       if (url.pathname === '/_portal/submissions' && submissions) {
-        const items = await submissions.listByUser(user.id);
+        const items = await submissions.listByUser(user.id, {
+          readPassword: req.method === 'GET' ? readSubmissionPassword : undefined,
+          onPasswordError: () => logger.warn?.('Could not read a submission report password'),
+        });
+        if (submissionsPageRefresh && req.method === 'GET') return json(res, 200, { submissions: items });
         const uploadEnabled = Boolean(transcriptUploads);
         if (renderPage) return await renderPage(req, res, { kind: 'submissions', user, items, uploadEnabled });
         return page(req, res, submissionsPage(user, items, uploadEnabled));
@@ -265,11 +272,11 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         try { await endSession(cookies(req)[SESSION]); }
         catch (cleanupError) { logger.error('Portal session cleanup failed', errorDetails(cleanupError)); }
         res.setHeader('Set-Cookie', cookie(SESSION, '', 0));
-        if (req.url?.startsWith('/api/')) return json(res, 401, { error: 'sign_in_required' });
+        if (jsonResponse) return json(res, 401, { error: 'sign_in_required' });
         return redirect(res, `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(req.url))}`);
       }
       if (error instanceof UserAccessError) {
-        if (req.url?.startsWith('/api/')) return json(res, 403, { error: error.message });
+        if (jsonResponse) return json(res, 403, { error: error.message });
         return html(res, 403, messagePage('Access unavailable', 'Your account does not have access to TIGER. Contact the TIGER owner.'));
       }
       if (error instanceof ApiAuthError) {
@@ -279,7 +286,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       const notFound = error.statusCode === 404;
       const authError = req.url?.startsWith('/auth/callback');
       logger.error('Portal request failed', { code: error.code || 'request_failed', status: notFound ? 404 : 500 });
-      if (req.url?.startsWith('/api/')) return json(res, notFound ? 404 : 503, { error: notFound ? 'not_found' : 'temporarily_unavailable' });
+      if (jsonResponse) return json(res, notFound ? 404 : 503, { error: notFound ? 'not_found' : 'temporarily_unavailable' });
       const loginError = new URL(req.url, config.origin).pathname === '/auth/login';
       const retryTarget = loginError
         ? `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(new URL(req.url, config.origin).searchParams.get('returnTo')))}`

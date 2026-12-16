@@ -22,6 +22,10 @@ export function loadConfig(env = process.env) {
   if (env.TRANSCRIPT_STORAGE_ACCOUNT && !/^[a-z0-9]{3,24}$/.test(env.TRANSCRIPT_STORAGE_ACCOUNT)) {
     throw new Error('TRANSCRIPT_STORAGE_ACCOUNT must be an Azure storage account name');
   }
+  const keyVault = env.KEY_VAULT_URL && new URL(env.KEY_VAULT_URL);
+  if (keyVault && (keyVault.protocol !== 'https:' || keyVault.username || keyVault.password || keyVault.pathname !== '/' || keyVault.search || keyVault.hash)) {
+    throw new Error('KEY_VAULT_URL must be an HTTPS origin');
+  }
   return {
     origin: origin.origin, host: origin.host, issuer: issuer.href.replace(/\/$/, ''),
     clientId: env.OIDC_CLIENT_ID, apiAudience, apiScope: TIGER_API_SCOPE,
@@ -34,6 +38,8 @@ export function loadConfig(env = process.env) {
     cosmosDatabase: env.COSMOS_DATABASE || 'tiger',
     userContainer: env.PORTAL_USER_CONTAINER || 'users',
     meetingContainer: env.COSMOS_CONTAINER || 'meetings',
+    meetingSecurityContainer: env.COSMOS_MEETING_SECURITY_CONTAINER || 'meetingSecurity',
+    keyVaultUrl: keyVault?.origin,
     port: Number(env.PORT || 8080),
   };
 }

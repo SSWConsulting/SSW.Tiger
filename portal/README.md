@@ -45,6 +45,7 @@ Use `.env.example` as the configuration reference. Keep local `.env` files untra
 | `TRANSCRIPT_STORAGE_ACCOUNT` | Function runtime storage account for .vtt uploads. Leave empty to hide the upload entry point. |
 | `PORTAL_SESSION_CONTAINER` | Private session container (`portal-sessions`) |
 | `COSMOS_ENDPOINT`, `COSMOS_DATABASE`, `PORTAL_USER_CONTAINER` | Cosmos account, database and users container |
+| `KEY_VAULT_URL` | The processor's environment Key Vault URL, used to decrypt report passwords for submitters |
 | `PORTAL_LEGACY_HOSTS` | Legacy hosts redirected to the canonical origin, preserving path and query |
 | `PORT` | HTTP listener port |
 
@@ -52,7 +53,9 @@ Azure data access uses managed identity in hosting and `DefaultAzureCredential` 
 
 To enable uploads, provision the Cosmos `submissions` container with `infra/main.bicep` before deploying the Portal, queue Function and processor image. The runtime identities need read and write access to that container. Apply `manageTranscriptUploadRoles=true` using an identity permitted to assign roles, or verify the shared runtime identity already has Blob Data Contributor on `transcript-submissions` and Queue Data Message Sender on `transcript-notifications`. Set `transcriptStorageAccountName` to the Function runtime account and configure the Job to publish to the private report container.
 
-Signed-in users can submit WebVTT files up to 10 MB and track them in **My submissions**. The view only returns records owned by the current Portal user and links to the report once the Job has published it. A submission with an unconfirmed queue or Job outcome stays visible as **Status unavailable** and can recover when the Job updates the record. Historical Static Web Apps submissions use a different owner identity and require a verified mapping before they can appear here. For protected projects, operators can retrieve the password with `npm run tiger:security -- show --project <slug> --meeting-id <id>`.
+Signed-in users can submit WebVTT files up to 10 MB and track them in **My submissions**. The view only returns records owned by the current Portal user and links to the report once the Job has published it. A submission with an unconfirmed queue or Job outcome stays visible as **Status unavailable** and can recover when the Job updates the record. Historical Static Web Apps submissions use a different owner identity and require a verified mapping before they can appear here.
+
+For a completed protected upload, **My submissions** shows the uploader the current report password. The Portal reads the encrypted record from `meetingSecurity` and decrypts it using the versioned Key Vault secret. The shared runtime identity needs permission to read both. Configure `KEY_VAULT_URL` on existing Portal apps before the first release with password display. If the password is unavailable, the page keeps the report link and asks the uploader to contact the TIGER owner. Operators can retrieve the password with `npm run tiger:security -- show --project <slug> --meeting-id <id>`.
 
 Changing the Portal origin does not migrate historical reports or remove public copies. The processor's `DASHBOARD_BASE_URL` and `DASHBOARD_CONTAINER` determine where new reports are linked and stored. The pipeline does not publish a root project listing in either container; the authenticated Portal generates it on request. Existing `$web` reports require a separate migration; `scripts/migrate-reports.js` provides copy/verification and manifest-based cleanup. Deployment, migration and acceptance records are maintained outside this repository.
 

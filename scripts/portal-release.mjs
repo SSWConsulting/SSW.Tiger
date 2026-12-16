@@ -128,6 +128,8 @@ export function validateRuntime(config, app, runtime, settings) {
   // Report setting names only; never print credentials from application settings.
   for (const [key, value] of Object.entries(expected)) assert.ok(values[key] === value, `App setting mismatch: ${key}`);
   assert.ok(new URL(values.COSMOS_ENDPOINT).origin === `https://${config.cosmos}.documents.azure.com`, 'App setting mismatch: COSMOS_ENDPOINT');
+  const vaultUrl = `https://kv-tiger-${config.target}.vault.azure.net`;
+  assert.ok([vaultUrl, `${vaultUrl}/`].includes(values.KEY_VAULT_URL), 'App setting mismatch: KEY_VAULT_URL');
   assert.ok(values.SCM_DO_BUILD_DURING_DEPLOYMENT?.toLowerCase() === 'true', 'Remote dependency build must be enabled');
   assert.ok(!values.WEBSITE_RUN_FROM_PACKAGE || values.WEBSITE_RUN_FROM_PACKAGE === '0', 'Run-from-package conflicts with remote build');
   assert.ok(!values.OIDC_CLIENT_SECRET, 'Portal uses a public PKCE client');

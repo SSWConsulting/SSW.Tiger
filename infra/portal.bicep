@@ -11,6 +11,7 @@ param oidcClientId string = 'ssw-tiger-portal'
 param apiAudience string = 'tiger'
 param cosmosAccountName string = 'cosmos-${project}-${environment}'
 param cosmosDatabaseName string = 'tiger'
+param keyVaultName string = take(toLower('kv-${project}-${environment}'), 24)
 param dashboardStorageAccountName string
 param dashboardContainer string = 'reports'
 @description('Function runtime storage account for transcript uploads. Leave empty until the upload pipeline is deployed.')
@@ -152,6 +153,7 @@ resource app 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'OIDC_API_AUDIENCE', value: apiAudience }
         { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
         { name: 'COSMOS_DATABASE', value: database.name }
+        { name: 'KEY_VAULT_URL', value: 'https://${keyVaultName}${az.environment().suffixes.keyvaultDns}' }
         { name: 'DASHBOARD_STORAGE_ACCOUNT', value: dashboardStorageAccountName }
         { name: 'DASHBOARD_CONTAINER', value: dashboardContainer }
         { name: 'TRANSCRIPT_STORAGE_ACCOUNT', value: transcriptStorageAccountName }

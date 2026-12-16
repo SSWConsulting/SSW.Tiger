@@ -32,20 +32,35 @@ export class SubmissionStore {
     }
   }
 
-  async listByUser(ownerId) {
+  async listByUser(ownerId, { readPassword, onPasswordError } = {}) {
     const { resources } = await this.container.items.query({
-      query: 'SELECT c.requestId, c.displayName, c.status, c.dashboardPath, c.submittedAt, c.updatedAt, c.failureReason ' +
+      query: 'SELECT c.requestId, c.projectName, c.displayName, c.status, c.dashboardPath, c.submittedAt, c.updatedAt, c.failureReason, c.passwordProtected ' +
         "FROM c WHERE c.type = 'submission' AND c.ownerId = @ownerId ORDER BY c.submittedAt DESC",
       parameters: [{ name: '@ownerId', value: ownerId }],
     }).fetchAll();
-    return resources.map(row => ({
-      ...row,
-      // A missing terminal write does not establish failure. The row can still recover on refresh.
-      status: ['accepted', 'processing'].includes(row.status) &&
-        this.now() - Date.parse(row.updatedAt) >= STATUS_CONFIRMATION_WINDOW_MS ? 'unconfirmed' : row.status,
-      dashboardPath: row.status === 'completed' &&
-        /^\/[a-z0-9]+(?:-[a-z0-9]+)*\/\d{4}-\d{2}-\d{2}-\d{6}-[a-f0-9]{8}\/$/.test(row.dashboardPath || '')
-        ? row.dashboardPath : null,
+    return Promise.all(resources.map(async ({ projectName, ...row }) => {
+      const report = /^\/([a-z0-9]+(?:-[a-z0-9]+)*)\/(\d{4}-\d{2}-\d{2}-\d{6}-[a-f0-9]{8})\/$/.exec(row.dashboardPath || '');
+      const item = {
+        ...row,
+        // A missing terminal write does not establish failure. The row can still recover on refresh.
+        status: ['accepted', 'processing'].includes(row.status) &&
+          this.now() - Date.parse(row.updatedAt) >= STATUS_CONFIRMATION_WINDOW_MS ? 'unconfirmed' : row.status,
+        dashboardPath: row.status === 'completed' && report ? row.dashboardPath : null,
+      };
+      if (readPassword && item.dashboardPath && report[1] === projectName) {
+        try {
+          // Use the current security record because operators can protect a report after submission.
+          const protection = await readPassword(projectName, report[2]);
+          if (protection) {
+            item.passwordProtected = true;
+            if (protection.password) item.dashboardPassword = protection.password;
+            else onPasswordError?.();
+          }
+        } catch {
+          onPasswordError?.();
+        }
+      }
+      return item;
     }));
   }
 }

@@ -33,7 +33,9 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
 
     async function load() {
       try {
-        const response = await fetch('/api/v1/submissions', { signal: controller.signal });
+        const response = await fetch('/_portal/submissions', {
+          headers: { Accept: 'application/json' }, signal: controller.signal,
+        });
         if (controller.signal.aborted) return;
         if ([401, 403].includes(response.status)) {
           pending = false;
@@ -79,6 +81,10 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
           h('p', null, Number.isNaN(date.getTime()) ? '' : `Submitted ${dateFormat.format(date)}`,
             duration && ` · took ${duration}`),
           item.status === 'failed' && item.failureReason && h('p', null, item.failureReason),
+          item.status === 'completed' && item.passwordProtected &&
+            h('p', null, item.dashboardPassword
+              ? h('span', null, 'Password: ', h('code', null, item.dashboardPassword))
+              : 'Password protected. Contact the TIGER owner for the password.'),
           item.status === 'unconfirmed' && h('p', null, 'Processing could not be confirmed. Check this page again later.')),
         item.dashboardPath && h('a', { className: 'button', href: item.dashboardPath }, 'Open dashboard'));
     })) : !error && h('section', { className: 'empty' },
