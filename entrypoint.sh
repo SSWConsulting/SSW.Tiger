@@ -18,17 +18,24 @@ CANCEL_CHECKER_PID=""
 CANCELLED_FILE="/tmp/tiger-cancelled"
 CANCELLED_NOTIFIED_FILE="/tmp/tiger-cancelled-notified"
 
+# Pass notification recipients only to the sender. The processor stores the meeting participants.
+CARD_RECIPIENTS_JSON=""
+
+send_lifecycle_notification() {
+    PARTICIPANTS_JSON="$CARD_RECIPIENTS_JSON" NOTIFICATION_TYPE="$1" node processor/sendNotification.js >/dev/null
+}
+
 send_cancelled_notification() {
     if [ -f "$CANCELLED_NOTIFIED_FILE" ]; then
         return
     fi
 
-    if [ -z "$LOGIC_APP_URL" ] || [ -z "$PARTICIPANTS_JSON" ]; then
+    if [ -z "$LOGIC_APP_URL" ] || [ -z "$CARD_RECIPIENTS_JSON" ]; then
         return
     fi
 
     touch "$CANCELLED_NOTIFIED_FILE"
-    NOTIFICATION_TYPE="cancelled" node processor/sendNotification.js >/dev/null || true
+    send_lifecycle_notification cancelled || true
 }
 
 is_user_cancelled() {
@@ -127,9 +134,8 @@ EOF
 
 # Send failure notification
 send_failure_notification() {
-    if [ -n "$LOGIC_APP_URL" ] && [ -n "$PARTICIPANTS_JSON" ]; then
-        export NOTIFICATION_TYPE="failed"
-        node processor/sendNotification.js >/dev/null || true
+    if [ -n "$LOGIC_APP_URL" ] && [ -n "$CARD_RECIPIENTS_JSON" ]; then
+        send_lifecycle_notification failed || true
     fi
 }
 
@@ -156,12 +162,11 @@ run_pipeline() {
         # erroring; fall back to notifying the meeting organizer ($GRAPH_USER_ID)
         # so a failure during transcript fetch is never silent.
         FAILED_SUBJECT=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingSubject || ''" 2>/dev/null || echo "")
-        FAILED_PARTICIPANTS=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).participants || [])" 2>/dev/null || echo "[]")
-        if [ "$FAILED_PARTICIPANTS" = "[]" ] && [ -n "$GRAPH_USER_ID" ]; then
-            FAILED_PARTICIPANTS="[{\"userId\":\"$GRAPH_USER_ID\"}]"
+        CARD_RECIPIENTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).participants || [])" 2>/dev/null || echo "[]")
+        if [ "$CARD_RECIPIENTS_JSON" = "[]" ] && [ -n "$GRAPH_USER_ID" ]; then
+            CARD_RECIPIENTS_JSON="[{\"userId\":\"$GRAPH_USER_ID\"}]"
         fi
         export MEETING_SUBJECT="$FAILED_SUBJECT"
-        export PARTICIPANTS_JSON="$FAILED_PARTICIPANTS"
         send_failure_notification
 
         exit 1
@@ -213,8 +218,7 @@ run_pipeline() {
     PROJECT_NAME=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).displayName")
     MEETING_SUBJECT=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingSubject")
     PARTICIPANTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).participants || [])")
-    local card_participants_json
-    card_participants_json=$(echo "$DOWNLOAD_RESULT" | node -pe "const result = JSON.parse(require('fs').readFileSync('/dev/stdin').toString()); JSON.stringify(result.notificationParticipants ?? result.participants ?? [])")
+    CARD_RECIPIENTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "const result = JSON.parse(require('fs').readFileSync('/dev/stdin').toString()); JSON.stringify(result.notificationParticipants ?? result.participants ?? [])")
     MEETING_DURATION=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingDuration || ''")
     INVITEES_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).invitees || [])")
     VTT_INFO_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).vttInfo || {})")
@@ -233,10 +237,9 @@ run_pipeline() {
     # Step 2: Send "started" notification (if configured)
     # Includes cancel URL if available, allowing users to cancel processing
     if [ -n "$LOGIC_APP_URL" ]; then
-        export NOTIFICATION_TYPE="started"
         # CANCEL_URL and JOB_EXECUTION_ID are passed from Azure Function
         # They will be included in the notification payload for the Cancel button
-        PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null || log "warn" "Started notification failed"
+        send_lifecycle_notification started || log "warn" "Started notification failed"
     fi
 
     # Step 3: Process transcript
@@ -296,13 +299,12 @@ run_pipeline() {
     # Step 4: Send "completed" notification (if configured)
     if [ -n "$LOGIC_APP_URL" ]; then
         log "info" "Sending completed notification..."
-        export NOTIFICATION_TYPE="completed"
         export DASHBOARD_URL="$DEPLOYED_URL"
         export PASSWORD_PROTECTED="$PASSWORD_PROTECTED"
         export DASHBOARD_PASSWORD="$DASHBOARD_PASSWORD"
         if [ "$PASSWORD_PROTECTED" = "true" ]; then
             set +e
-            PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null
+            send_lifecycle_notification completed
             COMPLETED_NOTIFICATION_EXIT_CODE=$?
             set -e
             if [ "$COMPLETED_NOTIFICATION_EXIT_CODE" -ne 0 ]; then
@@ -311,7 +313,7 @@ run_pipeline() {
                 exit 1
             fi
         else
-            PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null || log "warn" "Completed notification failed"
+            send_lifecycle_notification completed || log "warn" "Completed notification failed"
         fi
     fi
 }
