@@ -3,7 +3,7 @@
 /**
  * Send Teams Notification via Logic App
  *
- * Sends private messages to each meeting participant via Azure Logic App.
+ * Sends private messages to verified SSW meeting participants via Azure Logic App.
  * Logic App uses Flow bot to send individual messages.
  *
  * Usage:
@@ -27,6 +27,8 @@
  */
 
 const { log } = require("../lib/logger");
+const { getGraphToken } = require("./downloadTranscript");
+const { filterSswNotificationRecipients } = require("../azure-function/src/lib/sswNotificationRecipients");
 
 const CONFIG = {
   logicAppUrl: process.env.LOGIC_APP_URL,
@@ -66,7 +68,17 @@ function parseParticipants() {
   }
 }
 
-async function sendViaLogicApp(participants) {
+async function sendViaLogicApp(candidates) {
+  const participants = await filterSswNotificationRecipients(candidates, getGraphToken);
+  if (participants.length === 0) {
+    // Nobody would learn the password, so this must not pass as a successful run.
+    if (CONFIG.notificationType === "completed" && CONFIG.passwordProtected) {
+      throw new Error("Password-protected dashboard has no verified SSW recipients");
+    }
+    log("warn", "No verified SSW recipients, skipping notification");
+    return { success: true, recipientCount: 0, skipped: true };
+  }
+
   const payload = {
     notificationType: CONFIG.notificationType,
     dashboardUrl: CONFIG.dashboardUrl,
@@ -134,24 +146,14 @@ async function sendViaLogicApp(participants) {
       hasCancelUrl: !!payload.cancelUrl,
     },
   );
+  return { success: true, recipientCount: participants.length };
 }
 
 async function main() {
   try {
     validateRequiredConfig(CONFIG);
 
-    const participants = parseParticipants();
-    validateParticipantsForNotification(CONFIG, participants);
-
-    if (participants.length === 0) {
-      log("warn", "No participants to notify, skipping");
-      outputResult({ success: true, recipientCount: 0, skipped: true });
-      process.exit(0);
-    }
-
-    await sendViaLogicApp(participants);
-
-    outputResult({ success: true, recipientCount: participants.length });
+    outputResult(await sendViaLogicApp(parseParticipants()));
     process.exit(0);
   } catch (error) {
     log("error", error.message, { stack: error.stack });
@@ -177,16 +179,6 @@ function validateRequiredConfig(config) {
   }
 }
 
-function validateParticipantsForNotification(config, participants) {
-  if (
-    config.notificationType === "completed" &&
-    config.passwordProtected &&
-    participants.length === 0
-  ) {
-    throw new Error("Participants are required for password-protected completed notifications");
-  }
-}
-
 if (require.main === module) {
   main();
 }
@@ -195,6 +187,5 @@ module.exports = {
   sendViaLogicApp,
   parseParticipants,
   validateRequiredConfig,
-  validateParticipantsForNotification,
   CONFIG,
 };

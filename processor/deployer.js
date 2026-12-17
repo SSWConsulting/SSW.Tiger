@@ -16,8 +16,7 @@ const fs = require("fs").promises;
 const os = require("os");
 const path = require("path");
 const { log } = require("../lib/logger");
-const { upsertMeeting, queryMeetings, getProjectPolicy, upsertMeetingSecurity } = require("../lib/cosmosClient");
-const { mergeCurrentMeeting, renderProjectIndex } = require("./projectIndex");
+const { upsertMeeting, getProjectPolicy, upsertMeetingSecurity } = require("../lib/cosmosClient");
 const {
   generateDashboardPassword,
   encryptDashboardHtml,
@@ -30,9 +29,7 @@ const {
 const {
   DASHBOARD_HTML_CACHE_CONTROL,
   dashboardContainerName,
-  usesPrivateContainer,
   encodeDisplayName,
-  decodeDisplayName,
 } = require("../lib/dashboardBlob");
 const { dashboardUrl } = require("../lib/dashboardUrl");
 
@@ -110,8 +107,7 @@ function buildDashboardUploadArgs({ dashboardDir, blobDestination, storageAccoun
  *
  * @param {Object} params
  * @param {boolean} [params.requireProtection] - the dashboard quotes protected
- *   meetings (via Trends history), so it must never be published publicly -
- *   even where prepareDashboardForDeployment would otherwise fail open
+ *   meetings (via Trends history), so its own password protection is required
  * @returns {string} deployed URL
  */
 async function deployDashboard({ dashboardPath, projectName, meetingId, displayName, requireProtection = false }) {
@@ -120,8 +116,12 @@ async function deployDashboard({ dashboardPath, projectName, meetingId, displayN
     throw new Error("DASHBOARD_STORAGE_ACCOUNT not set");
   }
 
-  // Fail fast on a malformed DASHBOARD_BASE_URL before anything is uploaded
-  if (process.env.DASHBOARD_BASE_URL) dashboardUrl(process.env.DASHBOARD_BASE_URL);
+  const container = dashboardContainerName();
+  if (container !== "reports") {
+    throw new Error("New dashboards must be published to the Portal reports container");
+  }
+  const storagePath = `${projectName}/${meetingId}`;
+  const deployedUrl = dashboardUrl(process.env.DASHBOARD_BASE_URL, [projectName, meetingId]);
 
   const security = await prepareDashboardForDeployment({
     dashboardPath,
@@ -130,12 +130,12 @@ async function deployDashboard({ dashboardPath, projectName, meetingId, displayN
   });
   if (requireProtection && !security.passwordProtected) {
     throw new Error(
-      `Refusing to publish a public dashboard for '${projectName}/${meetingId}': its Trends history includes password-protected meetings`,
+      `Refusing to publish '${projectName}/${meetingId}' without password protection because its Trends history includes password-protected meetings`,
     );
   }
   const dashboardDir = security.uploadDir || path.dirname(dashboardPath);
 
-  const blobDestination = `${dashboardContainerName()}/${projectName}/${meetingId}`;
+  const blobDestination = `${container}/${storagePath}`;
 
   log("info", "Deploying dashboard to blob storage", {
     storageAccount,
@@ -176,24 +176,6 @@ async function deployDashboard({ dashboardPath, projectName, meetingId, displayN
     throw err;
   }
 
-  // Build the dashboard URL
-  let host = process.env.DASHBOARD_BASE_URL;
-  if (!host) {
-    try {
-      host = execFileSync("az", [
-        "storage", "account", "show",
-        "--name", storageAccount,
-        "--query", "primaryEndpoints.web",
-        "-o", "tsv",
-      ], { encoding: "utf-8", shell: isWindows }).trim().replace(/^https?:\/\//, "").replace(/\/$/, "");
-    } catch {
-      host = `${storageAccount}.z8.web.core.windows.net`;
-      log("warn", "Could not query storage account, using fallback hostname", { host });
-    }
-  }
-
-  const storagePath = `${projectName}/${meetingId}`;
-  const deployedUrl = dashboardUrl(host, [projectName, meetingId]);
   log("info", "Dashboard deployed", { url: deployedUrl });
   return {
     deployedUrl,
@@ -223,7 +205,7 @@ async function prepareDashboardForDeployment({ dashboardPath, projectName, meeti
         "COSMOS_ENDPOINT is required to evaluate dashboard security policy",
       );
     }
-    log("warn", "COSMOS_ENDPOINT not set, deploying public dashboard", {
+    log("warn", "COSMOS_ENDPOINT not set, deploying without a dashboard password", {
       projectName,
       meetingId,
     });
@@ -241,7 +223,7 @@ async function prepareDashboardForDeployment({ dashboardPath, projectName, meeti
         `Failed to read dashboard security policy for project '${projectName}': ${err.message}`,
       );
     }
-    log("warn", "Could not read project security policy, deploying public dashboard", {
+    log("warn", "Could not read project security policy, deploying without a dashboard password", {
       projectName,
       meetingId,
       error: err.message,
@@ -259,7 +241,7 @@ async function prepareDashboardForDeployment({ dashboardPath, projectName, meeti
   });
 
   if (!policy?.passwordProtectionEnabled) {
-    log("info", "Deploying public dashboard because password protection is not enabled", {
+    log("info", "Deploying without a dashboard password because password protection is not enabled", {
       projectName,
       meetingId,
       policyFound: !!policy,
@@ -376,133 +358,12 @@ async function persistToCosmos({ projectName, meetingId, meetingDate, dashboardP
   return result;
 }
 
-/**
- * Read the display name stored on an already-published project index.
- * Returns "" when the blob or its metadata is missing; other az failures are
- * logged so a fallback to the slug is never silent.
- */
-function readPublishedDisplayName({ execFileSync, isWindows, storageAccount, blobName }) {
-  let output;
-  try {
-    output = execFileSync("az", quoteForShell([
-      "storage", "blob", "metadata", "show",
-      "--container-name", dashboardContainerName(),
-      "--name", blobName,
-      "--account-name", storageAccount,
-      "--auth-mode", "login",
-      "-o", "json",
-    ], isWindows), { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], shell: isWindows });
-  } catch (err) {
-    if (!/BlobNotFound|does not exist/i.test(String(err.stderr || ""))) {
-      log("warn", "Could not read published project display name, falling back to slug", {
-        blobName,
-        stderr: err.stderr,
-      });
-    }
-    return "";
-  }
-  return decodeDisplayName(JSON.parse(output || "{}").displayname);
-}
-
-/**
- * Generate and deploy the per-project index page listing all meeting
- * dashboards, so https://{host}/{project}/ shows a landing page.
- *
- * Meeting list comes from Cosmos DB; the just-deployed meeting is merged
- * in so the index is complete even if persistence failed or was skipped.
- *
- * Must run after deployDashboard in the same process — it reuses the
- * az CLI session established there (no separate login).
- *
- * @returns {string} deployed index URL (without hostname lookup, path only on fallback)
- */
-async function deployProjectIndex({ projectName, displayName, currentMeeting }) {
-  // The Portal lists private reports dynamically, so static project pages no longer need to be published.
-  if (usesPrivateContainer()) {
-    return process.env.DASHBOARD_BASE_URL
-      ? `${dashboardUrl(process.env.DASHBOARD_BASE_URL, [projectName])}/`
-      : `/${encodeURIComponent(projectName)}/`;
-  }
-  const storageAccount = process.env.DASHBOARD_STORAGE_ACCOUNT;
-  if (!storageAccount) {
-    throw new Error("DASHBOARD_STORAGE_ACCOUNT not set");
-  }
-
-  // Gather the project's meetings
-  let meetings = [];
-  if (process.env.COSMOS_ENDPOINT) {
-    try {
-      meetings = await queryMeetings({ projectName, excludeConsolidated: true });
-    } catch (err) {
-      log("warn", "Could not query meetings for project index, using current meeting only", {
-        error: err.message,
-      });
-    }
-  }
-  meetings = mergeCurrentMeeting(meetings, currentMeeting);
-
-  const { execFileSync } = require("child_process");
-  const isWindows = process.platform === "win32";
-  const blobName = `${projectName}/index.html`;
-
-  // --overwrite replaces blob metadata, so a caller without a display name
-  // (deploy-local) keeps the one already published rather than reverting to the slug
-  const resolvedDisplayName = displayName
-    || readPublishedDisplayName({ execFileSync, isWindows, storageAccount, blobName })
-    || projectName;
-
-  // Render from template
-  const templatePath = path.join(__dirname, "..", "templates", "project-index.html");
-  const template = await fs.readFile(templatePath, "utf-8");
-  const html = renderProjectIndex({
-    template,
-    displayName: resolvedDisplayName,
-    meetings,
-    generatedAt: new Date().toISOString(),
-  });
-
-  const localPath = path.join(os.tmpdir(), `tiger-project-index-${projectName}.html`);
-  await fs.writeFile(localPath, html, "utf-8");
-
-  // Upload as {project}/index.html in the static website container
-  log("info", "Deploying project index to blob storage", {
-    storageAccount,
-    blobName,
-    meetingCount: meetings.length,
-  });
-
-  try {
-    execFileSync("az", quoteForShell([
-      "storage", "blob", "upload",
-      "--file", localPath,
-      "--container-name", dashboardContainerName(),
-      "--name", blobName,
-      "--account-name", storageAccount,
-      "--auth-mode", "login",
-      "--content-type", "text/html; charset=utf-8",
-      "--content-cache-control", DASHBOARD_HTML_CACHE_CONTROL,
-      // Read back by the root portal; URI-encoded because blob metadata must be ASCII
-      "--metadata", `displayname=${encodeDisplayName(resolvedDisplayName)}`,
-      "--overwrite",
-    ], isWindows), { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], shell: isWindows });
-  } catch (err) {
-    log("error", "Project index upload failed", { stderr: err.stderr });
-    throw err;
-  }
-
-  const host = process.env.DASHBOARD_BASE_URL;
-  const indexUrl = host ? `${dashboardUrl(host, [projectName])}/` : `/${encodeURIComponent(projectName)}/`;
-  log("info", "Project index deployed", { url: indexUrl });
-  return indexUrl;
-}
-
 module.exports = {
   buildDashboardUploadArgs,
   checkOutputExists,
   copyToOutputDirectory,
   deployDashboard,
   persistToCosmos,
-  deployProjectIndex,
   prepareDashboardForDeployment,
   teamsMeetingFromEnv,
 };

@@ -440,7 +440,7 @@ CLAUDE_CODE_OAUTH_TOKEN=...        # Subscription
 
 # Azure Blob Storage Deployment
 DASHBOARD_STORAGE_ACCOUNT=<storage-account-name>
-DASHBOARD_BASE_URL=dashboards.sswtiger.com
+DASHBOARD_BASE_URL=portal.sswtiger.com
 ```
 
 **Optional**:

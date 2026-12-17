@@ -39,6 +39,7 @@ WORKDIR /app
 # Copy application code
 COPY processor/ ./processor/
 COPY lib/ ./lib/
+COPY azure-function/src/lib/sswNotificationRecipients.js ./azure-function/src/lib/sswNotificationRecipients.js
 COPY CLAUDE.md ./
 COPY .claude/agents/ ./.claude/agents/
 COPY .claude/skills/ ./.claude/skills/
