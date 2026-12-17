@@ -1,19 +1,6 @@
 name: Build Container
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - 'Dockerfile'
-      - 'processor/**'
-      - 'lib/**'
-      - 'azure-function/src/lib/sswNotificationRecipients.js'
-      - 'entrypoint.sh'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.claude/**'
-      - 'templates/**'
-      - 'CLAUDE.md'
   pull_request:
     branches: [main, master]
     paths:
