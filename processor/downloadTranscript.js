@@ -39,8 +39,6 @@
 const fs = require("fs").promises;
 const path = require("path");
 const { log } = require("../lib/logger");
-const { usesPrivateContainer } = require("../lib/dashboardBlob");
-const { SSW_TENANT_ID } = require("../azure-function/src/lib/sswNotificationRecipients");
 const { sanitizeId } = require("../lib/sanitize");
 const cosmos = require("../lib/cosmosClient");
 
@@ -66,8 +64,6 @@ const CONFIG = {
   skipSubjectFilter: process.env.SKIP_SUBJECT_FILTER === "true",
   // Subject passed to TriggerProcessing, for meetings Graph returns without one
   subjectOverride: (process.env.MEETING_SUBJECT_OVERRIDE || "").trim(),
-  // SSW tenant ID for filtering external meetings
-  sswTenantId: SSW_TENANT_ID,
 };
 
 /**
@@ -534,32 +530,112 @@ async function recoverTranscriptFromList(token) {
   return newest;
 }
 
-async function fetchActualParticipantsFromChat(token, chatId, callId) {
-  // Fetch chat messages and extract actual participants for a specific call session
-  // Sources: recording initiator + meeting starter + members joined/left + call ended participants
-  // Events with callId filtered directly; membersJoined/Left use time range (no callId in those events)
-  // Deduped by userId
-  const graphUrl = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}/messages?$top=50`;
+async function fetchChatMessagePage(token, graphUrl) {
+  let invalidGroupId = false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let delayMs = 1000;
+    try {
+      const response = await fetch(graphUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.ok) {
+        return { page: await response.json() };
+      }
 
+      if (response.status === 429) {
+        const retryAfterSeconds = Number(response.headers.get("Retry-After"));
+        if (retryAfterSeconds > 0) delayMs = retryAfterSeconds * 1000;
+      }
+      const errorText = await response.text();
+      invalidGroupId ||= response.status === 400 && errorText.includes("Group Id must be in GUID format");
+      log("warn", `Failed to fetch chat messages: ${response.status}`, { attempt, error: errorText });
+    } catch (error) {
+      log("warn", "Failed to read chat messages from Graph", {
+        attempt,
+        error: error.message,
+      });
+    }
+    if (attempt === 1) {
+      log("warn", "Retrying Graph chat messages lookup", { delayMs });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return { invalidGroupId };
+}
+
+const CHAT_LOOKUP_PAGE_LIMIT = 25;
+
+async function readCallMessages(token, endpoint, callId, earliestTime, previousLookup = {}) {
+  const query = new URLSearchParams({
+    $top: "20",
+    $orderby: "lastModifiedDateTime desc",
+    $filter: `lastModifiedDateTime gt ${new Date(earliestTime).toISOString()}`,
+  });
+  let url = `${endpoint}?${query}`;
+  let { callStartTime, callEndTime, lastRecordingTime } = previousLookup;
+  let invalidGroupId = false;
+  const messages = [];
+  // Limit paging so reprocessing an older call cannot scan the entire channel.
+  for (let pageCount = 0; url && pageCount < CHAT_LOOKUP_PAGE_LIMIT; pageCount++) {
+    const result = await fetchChatMessagePage(token, url);
+    if (!result.page) {
+      invalidGroupId = result.invalidGroupId;
+      break;
+    }
+    const { page } = result;
+
+    const events = page.value || [];
+    messages.push(...events);
+    for (const event of events) {
+      if (event.eventDetail?.callId !== callId) continue;
+      const timestamp = Date.parse(event.createdDateTime);
+      if (!Number.isFinite(timestamp)) continue;
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callStartedEventMessageDetail") {
+        callStartTime = Math.min(callStartTime ?? timestamp, timestamp);
+      }
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callEndedEventMessageDetail") {
+        callEndTime = Math.max(callEndTime ?? timestamp, timestamp);
+      }
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callRecordingEventMessageDetail") {
+        lastRecordingTime = Math.max(lastRecordingTime ?? timestamp, timestamp);
+      }
+    }
+
+    url = page["@odata.nextLink"];
+    // Once modification times predate the call, creation times on later pages do too.
+    const oldestModified = Date.parse(events.at(-1)?.lastModifiedDateTime);
+    if (
+      callStartTime > earliestTime && callEndTime >= callStartTime &&
+      (!url || oldestModified < callStartTime)
+    ) {
+      return { messages, callStartTime, callEndTime };
+    }
+    if (url && !url.startsWith("https://graph.microsoft.com/")) break;
+  }
+  return { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed: true, invalidGroupId };
+}
+
+async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate, transcriptEndDateTime) {
+  const endpoint = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}/messages`;
+  const transcriptTime = Date.parse(transcriptDate);
   log("debug", "Fetching participants for call session", { chatId, callId });
 
-  const response = await fetch(graphUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  if (!Number.isFinite(transcriptTime)) return { participants: [], lookupFailed: true };
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    log("warn", `Failed to fetch chat messages: ${response.status}`, {
-      error: errorText,
-    });
-    return []; // Return empty array on failure, don't block the pipeline
+  const hourMs = 60 * 60 * 1000;
+  let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
+  if (result.invalidGroupId) {
+    log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
+    const retry = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs, result);
+    result = { ...retry, messages: [...retry.messages, ...result.messages] };
   }
-
-  const data = await response.json();
-  const messages = data.value || [];
+  const { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed } = result;
+  // Transcript metadata provides the stop time. The chat event only signals availability.
+  const attendanceEndTime = callEndTime ?? lastRecordingTime ?? Date.parse(transcriptEndDateTime);
+  if (lookupFailed) {
+    log("warn", "Could not read the complete call time range", { chatId, callId });
+  }
 
   // Collect unique participants from multiple event types
   const participantMap = new Map(); // Use Map to dedupe by ID
@@ -585,38 +661,11 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
     }
   }
 
-  // First pass: find the time range for this call session (for membersJoined/Left filtering)
-  let callStartTime = null;
-  let callEndTime = null;
-
   for (const msg of messages) {
     const eventType = msg.eventDetail?.["@odata.type"];
     const eventCallId = msg.eventDetail?.callId;
 
-    if (eventCallId === callId) {
-      if (eventType === "#microsoft.graph.callStartedEventMessageDetail") {
-        callStartTime = new Date(msg.createdDateTime);
-      }
-      if (eventType === "#microsoft.graph.callEndedEventMessageDetail") {
-        callEndTime = new Date(msg.createdDateTime);
-      }
-      // Use last recording event as fallback end time (recording may stop before call ends)
-      if (eventType === "#microsoft.graph.callRecordingEventMessageDetail") {
-        const recordingTime = new Date(msg.createdDateTime);
-        if (!callEndTime || recordingTime > callEndTime) {
-          callEndTime = recordingTime;
-        }
-      }
-    }
-  }
-
-  // Second pass: collect participants from events
-  for (const msg of messages) {
-    const eventType = msg.eventDetail?.["@odata.type"];
-    const eventCallId = msg.eventDetail?.callId;
-    const eventTime = new Date(msg.createdDateTime);
-
-    // 1. callRecordingEventMessageDetail - person who started/stopped recording (has callId)
+    // Person who started or stopped recording (has callId).
     if (
       eventType === "#microsoft.graph.callRecordingEventMessageDetail" &&
       eventCallId === callId
@@ -632,7 +681,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
       }
     }
 
-    // 2. callStartedEventMessageDetail - meeting initiator (has callId)
+    // Meeting initiator (has callId).
     if (
       eventType === "#microsoft.graph.callStartedEventMessageDetail" &&
       eventCallId === callId
@@ -648,12 +697,13 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
       }
     }
 
-    // 3. membersJoinedEventMessageDetail - people who joined (no callId, use time range)
-    if (eventType === "#microsoft.graph.membersJoinedEventMessageDetail") {
-      const isInTimeRange =
-        callStartTime &&
-        eventTime >= callStartTime &&
-        (!callEndTime || eventTime <= callEndTime);
+    // Join and leave events have no callId, so keep them within this call's known time range.
+    if (
+      eventType === "#microsoft.graph.membersJoinedEventMessageDetail" ||
+      eventType === "#microsoft.graph.membersLeftEventMessageDetail"
+    ) {
+      const eventTime = Date.parse(msg.createdDateTime);
+      const isInTimeRange = eventTime >= callStartTime && eventTime <= attendanceEndTime;
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
@@ -670,29 +720,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
       }
     }
 
-    // 4. membersLeftEventMessageDetail - people who left (no callId, use time range)
-    if (eventType === "#microsoft.graph.membersLeftEventMessageDetail") {
-      const isInTimeRange =
-        callStartTime &&
-        eventTime >= callStartTime &&
-        (!callEndTime || eventTime <= callEndTime);
-
-      if (isInTimeRange) {
-        const members = msg.eventDetail?.members || [];
-        for (const member of members) {
-          if (member.id) {
-            addOrUpdateParticipant(participantMap, member.id, {
-              userId: member.id,
-              displayName: member.displayName || "",
-              tenantId: member.tenantId || "",
-              userIdentityType: member.userIdentityType || "",
-            });
-          }
-        }
-      }
-    }
-
-    // 5. callEndedEventMessageDetail - has callParticipants with full displayName (has callId)
+    // Call participants listed on the end event (has callId).
     if (
       eventType === "#microsoft.graph.callEndedEventMessageDetail" &&
       eventCallId === callId
@@ -719,7 +747,8 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
     participants: participants.map((p) => p.displayName || p.userId),
   });
 
-  return { participants, callStartTime, callEndTime };
+  if (lookupFailed) return { participants, lookupFailed: true };
+  return { participants, callStartTime: new Date(callStartTime), callEndTime: new Date(callEndTime) };
 }
 
 /**
@@ -1004,127 +1033,6 @@ function matchesMeetingFilter(subject) {
   }
 }
 
-/**
- * Check if a person is external (non-SSW)
- * Unified check for both meeting invitees and call participants
- * @param {Object} person - Person object with optional fields: upn, displayName, tenantId, userIdentityType, role
- * @returns {{isExternal: boolean, reason: string}}
- */
-function isExternalPerson(person) {
-  // Check 1: UPN contains "client" (case insensitive) - for invitees
-  if (person.upn && person.upn.toLowerCase().includes("client")) {
-    return {
-      isExternal: true,
-      reason: `UPN contains 'client': ${person.upn}`,
-    };
-  }
-
-  // Check 2: Non-AAD user type (anonymousGuest, personalMicrosoftAccountUser, etc.)
-  if (person.userIdentityType && person.userIdentityType !== "aadUser") {
-    return {
-      isExternal: true,
-      reason: `Non-AAD user type: ${person.userIdentityType}`,
-    };
-  }
-
-  // Check 3: Different tenant
-  if (person.tenantId && person.tenantId !== CONFIG.sswTenantId) {
-    return {
-      isExternal: true,
-      reason: `Different tenantId: ${person.displayName || person.upn || person.userId}`,
-    };
-  }
-
-  // Check 4: displayName doesn't include "SSW" (only if present and non-empty)
-  // Skip if displayName is null/undefined/empty to avoid false positives
-  if (
-    person.displayName &&
-    person.displayName.trim() !== "" &&
-    !person.displayName.toUpperCase().includes("SSW")
-  ) {
-    return {
-      isExternal: true,
-      reason: `displayName doesn't include 'SSW': ${person.displayName}`,
-    };
-  }
-
-  return { isExternal: false, reason: "" };
-}
-
-/**
- * Check if meeting has external participants based on meeting invite list (organizer + attendees)
- * @param {Object} meeting - Meeting object from Graph API
- * @returns {{hasExternal: boolean, reason: string}} result with reason if external found
- */
-function checkMeetingInviteesForExternal(meeting) {
-  const invitees = [];
-
-  // Add organizer
-  if (meeting.participants?.organizer) {
-    const org = meeting.participants.organizer;
-    invitees.push({
-      role: "organizer",
-      upn: org.upn || "",
-      displayName: org.identity?.user?.displayName || "",
-      tenantId: org.identity?.user?.tenantId || "",
-    });
-  }
-
-  // Add attendees
-  if (meeting.participants?.attendees) {
-    for (const att of meeting.participants.attendees) {
-      invitees.push({
-        role: "attendee",
-        upn: att.upn || "",
-        displayName: att.identity?.user?.displayName || "",
-        tenantId: att.identity?.user?.tenantId || "",
-      });
-    }
-  }
-
-  log("debug", "Checking meeting invitees for external users", {
-    inviteeCount: invitees.length,
-    invitees: invitees.map((i) => ({
-      role: i.role,
-      upn: i.upn,
-      displayName: i.displayName,
-    })),
-  });
-
-  for (const invitee of invitees) {
-    const check = isExternalPerson(invitee);
-    if (check.isExternal) {
-      log("info", `Found external invitee: ${check.reason}`, {
-        role: invitee.role,
-      });
-      return { hasExternal: true, reason: check.reason };
-    }
-  }
-
-  return { hasExternal: false, reason: "" };
-}
-
-/**
- * Check if meeting has external participants from chat messages
- * @param {Array} participants - Array of {userId, displayName, tenantId, userIdentityType}
- * @returns {boolean} true if any external participant found
- */
-function hasExternalParticipants(participants) {
-  if (!participants || participants.length === 0) {
-    return false; // No participants = can't determine, allow through
-  }
-
-  for (const p of participants) {
-    const check = isExternalPerson(p);
-    if (check.isExternal) {
-      log("info", `Found external participant: ${check.reason}`);
-      return true;
-    }
-  }
-
-  return false;
-}
-
 async function main() {
   // Track meeting context for error reporting. Hoisted to the outer scope so
   // that the catch block below can surface them in the error output, allowing
@@ -1132,6 +1040,7 @@ async function main() {
   // before saving the transcript.
   let meetingSubject = null;
   let chatParticipants = [];
+  let notificationParticipants;
 
   try {
     // Validate configuration (checks mock mode or Graph API config)
@@ -1166,19 +1075,28 @@ async function main() {
 
     // Get actual participants from chat messages
     const chatId = meeting.chatInfo?.threadId;
+    let participantLookupFailed = false;
     if (chatId && callId) {
       const chatResult = await fetchActualParticipantsFromChat(
         token,
         chatId,
         callId,
+        transcriptDate,
+        transcriptMeta.endDateTime,
       );
       chatParticipants = chatResult.participants;
+      participantLookupFailed = chatResult.lookupFailed === true;
     } else {
+      participantLookupFailed = true;
       log(
         "warn",
         "No chatId or callId found, cannot fetch actual participants",
         { chatId, callId },
       );
+    }
+    if (participantLookupFailed) {
+      // Keep the organizer fallback without adding the organizer to the attendance record.
+      notificationParticipants = [{ userId: CONFIG.userId }, ...chatParticipants];
     }
 
     // Download transcript content early so VTT duration is available for all notification types
@@ -1198,28 +1116,6 @@ async function main() {
       durationSeconds: meetingDurationSeconds,
       formatted: meetingDuration,
     });
-
-    // 仅旧版公开容器继续按参会者身份跳过会议。
-    if (!usesPrivateContainer()) {
-      const inviteeCheck = checkMeetingInviteesForExternal(meeting);
-      if (inviteeCheck.hasExternal) {
-        outputResult({
-          skipped: true,
-          reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
-          meetingDuration,
-        });
-        process.exit(0);
-      }
-
-      if (hasExternalParticipants(chatParticipants)) {
-        outputResult({
-          skipped: true,
-          reason: `Meeting has external participants (non-SSW): "${subject}"`,
-          meetingDuration,
-        });
-        process.exit(0);
-      }
-    }
 
     if (CONFIG.skipSubjectFilter) {
       log("info", "Subject filter skipped (manual trigger)", { subject });
@@ -1271,6 +1167,7 @@ async function main() {
       filename,
       meetingSubject: subject,
       participants: chatParticipants,
+      notificationParticipants,
       meetingDuration,
       invitees,
       vttInfo,
@@ -1299,6 +1196,7 @@ async function main() {
         : error.message,
       meetingSubject: meetingSubject || "",
       participants: chatParticipants,
+      notificationParticipants,
     };
     outputResult(errorOutput);
     process.exit(1);
@@ -1325,9 +1223,6 @@ module.exports = {
   extractProjectName,
   generateFilename,
   matchesMeetingFilter,
-  isExternalPerson,
-  checkMeetingInviteesForExternal,
-  hasExternalParticipants,
   detectVttSpeakerLabels,
   extractInviteeNames,
   validateConfig,

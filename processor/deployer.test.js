@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 const { describe, it } = require("node:test");
 
 const { DASHBOARD_HTML_CACHE_CONTROL } = require("../lib/dashboardBlob");
-const { buildDashboardUploadArgs, teamsMeetingFromEnv } = require("./deployer");
+const { buildDashboardUploadArgs, deployDashboard, teamsMeetingFromEnv } = require("./deployer");
 
 describe("dashboard deployment upload arguments", () => {
   it("stores the project display name on reports without a project index", () => {
@@ -12,7 +13,7 @@ describe("dashboard deployment upload arguments", () => {
   it("sets the shared cache policy on batch uploads", () => {
     const args = buildDashboardUploadArgs({
       dashboardDir: "C:\\temp\\dashboard",
-      blobDestination: "$web/crm/2026-07-16-120000",
+      blobDestination: "reports/crm/2026-07-16-120000",
       storageAccount: "satigerstagingweb",
     });
 
@@ -22,40 +23,62 @@ describe("dashboard deployment upload arguments", () => {
   });
 });
 
-it('private Portal deployments skip static project indexes', async () => {
-  const saved = { container: process.env.DASHBOARD_CONTAINER, base: process.env.DASHBOARD_BASE_URL };
-  process.env.DASHBOARD_CONTAINER = 'reports';
-  process.env.DASHBOARD_BASE_URL = 'https://portal.test';
-  try {
-    const { deployProjectIndex } = require('./deployer');
-    assert.equal(await deployProjectIndex({ projectName: 'Yak Team' }), 'https://portal.test/Yak%20Team/');
-  } finally {
-    for (const [key, value] of [['DASHBOARD_CONTAINER', saved.container], ['DASHBOARD_BASE_URL', saved.base]]) {
+describe("deployDashboard", () => {
+  const meeting = { dashboardPath: "/tmp/x/index.html", projectName: "tina", meetingId: "2026-10-13-130104" };
+
+  function configure(t, overrides = {}) {
+    const settings = {
+      DASHBOARD_STORAGE_ACCOUNT: "satigertest",
+      DASHBOARD_CONTAINER: undefined,
+      DASHBOARD_BASE_URL: "https://portal.test",
+      COSMOS_ENDPOINT: undefined,
+      AZURE_CLIENT_ID: undefined,
+      NODE_ENV: "development",
+      ...overrides,
+    };
+    function setEnv(key, value) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    const saved = Object.keys(settings).map((key) => [key, process.env[key]]);
+    t.after(() => saved.forEach(([key, value]) => setEnv(key, value)));
+    Object.entries(settings).forEach(([key, value]) => setEnv(key, value));
   }
-});
 
-describe("deployDashboard", () => {
-  it("refuses a public deploy when the dashboard quotes protected meetings", async () => {
-    const { deployDashboard } = require("./deployer");
-    const saved = { storage: process.env.DASHBOARD_STORAGE_ACCOUNT, cosmos: process.env.COSMOS_ENDPOINT, env: process.env.NODE_ENV };
-    // No Cosmos outside production -> the policy check fails open to a public deploy
-    process.env.DASHBOARD_STORAGE_ACCOUNT = "satigertest";
-    delete process.env.COSMOS_ENDPOINT;
-    process.env.NODE_ENV = "development";
-    try {
-      await assert.rejects(
-        deployDashboard({ dashboardPath: "/tmp/x/index.html", projectName: "tina", meetingId: "2026-10-13-130104", requireProtection: true }),
-        /Refusing to publish a public dashboard/,
-      );
-    } finally {
-      for (const [key, value] of [["DASHBOARD_STORAGE_ACCOUNT", saved.storage], ["COSMOS_ENDPOINT", saved.cosmos], ["NODE_ENV", saved.env]]) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
+  it("uploads to reports by default and returns the configured Portal link", async (t) => {
+    configure(t);
+    const az = t.mock.method(childProcess, "execFileSync", () => "");
+    const result = await deployDashboard(meeting);
+    assert.equal(result.deployedUrl, "https://portal.test/tina/2026-10-13-130104");
+    assert.equal(az.mock.callCount(), 1);
+    const [command, args] = az.mock.calls[0].arguments;
+    assert.equal(command, "az");
+    assert.equal(args[args.indexOf("--destination") + 1], "reports/tina/2026-10-13-130104");
+  });
+
+  it("rejects old and custom storage destinations before running Azure CLI", async (t) => {
+    configure(t);
+    const az = t.mock.method(childProcess, "execFileSync", () => "");
+    for (const container of ["$web", "custom-destination"]) {
+      process.env.DASHBOARD_CONTAINER = container;
+      await assert.rejects(deployDashboard(meeting), /Portal reports container/);
     }
+    assert.equal(az.mock.callCount(), 0);
+  });
+
+  it("requires a Portal base URL before uploading", async (t) => {
+    configure(t, { DASHBOARD_BASE_URL: undefined });
+    const az = t.mock.method(childProcess, "execFileSync", () => "");
+    await assert.rejects(deployDashboard(meeting), /Dashboard base URL is required/);
+    assert.equal(az.mock.callCount(), 0);
+  });
+
+  it("requires password protection when the dashboard quotes protected meetings", async (t) => {
+    configure(t);
+    await assert.rejects(
+      deployDashboard({ ...meeting, requireProtection: true }),
+      /without password protection/,
+    );
   });
 });
 

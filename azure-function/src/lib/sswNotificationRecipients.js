@@ -63,14 +63,25 @@ async function filterSswNotificationRecipients(participants, getToken) {
   const token = await getToken();
   const ids = [...candidates.keys()];
   const recipients = [];
-  // 限制并发。目录查询异常时，整条通知交由调用方处理。
+  let firstLookupError;
+  // Limit parallel lookups and handle each recipient's result independently.
   for (let offset = 0; offset < ids.length; offset += 8) {
     const batch = ids.slice(offset, offset + 8);
-    const verified = await Promise.all(batch.map((id) => isSswAccount(token, id)));
+    const verified = await Promise.allSettled(batch.map((id) => isSswAccount(token, id)));
     for (const [index, id] of batch.entries()) {
-      if (verified[index]) recipients.push(candidates.get(id));
+      const result = verified[index];
+      if (result.status === "rejected") {
+        firstLookupError ??= result.reason;
+        console.warn("Skipping recipient after SSW directory lookup failed", {
+          userId: id,
+          error: String(result.reason),
+        });
+      } else if (result.value) {
+        recipients.push(candidates.get(id));
+      }
     }
   }
+  if (recipients.length === 0 && firstLookupError) throw firstLookupError;
   return recipients;
 }
 

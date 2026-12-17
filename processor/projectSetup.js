@@ -7,7 +7,7 @@ const {
 } = require("../lib/sswPeopleResolver");
 
 /**
- * 上传文件带请求后缀，避免同秒生成的报告使用同一个路径。
+ * Uploaded filenames include a request suffix to avoid report path collisions within the same second.
  * @returns {{ meetingId: string, meetingDate: string, meetingTime: string }}
  */
 function validateTranscriptFilename(transcriptPath) {

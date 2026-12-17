@@ -16,7 +16,7 @@ param managedIdentityId string
 param managedIdentityClientId string
 param dashboardStorageAccountName string
 param dashboardBaseUrl string
-param dashboardContainer string = '$web'
+param dashboardContainer string
 
 // Application Insights for logging
 param appInsightsConnectionString string

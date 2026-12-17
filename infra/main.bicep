@@ -16,11 +16,11 @@ param project string
 @description('Environment: dev or prod')
 param environment string
 
-@description('Dashboard hostname shared by the Function App and processor. Switch to portal.sswtiger.com after DNS and HTTPS are ready.')
-param dashboardBaseUrl string = environment == 'staging' ? 'dashboards.sswtiger.com' : 'dashboards-${environment}.sswtiger.com'
+@description('Portal hostname shared by the Function App and processor.')
+param dashboardBaseUrl string
 
-@description('Report container. Switch from $web to reports after Portal migration validation.')
-param dashboardContainer string = '$web'
+@description('Private Portal report container.')
+param dashboardContainer string = 'reports'
 
 @description('Cost category tag for billing')
 param costCategoryTag CostCategoryTag

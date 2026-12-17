@@ -12,13 +12,14 @@
  * Prerequisites:
  *   - Azure CLI installed and logged in (az login)
  *   - DASHBOARD_STORAGE_ACCOUNT set in .env
- *   - DASHBOARD_BASE_URL set in .env (optional, falls back to Azure hostname)
+ *   - DASHBOARD_BASE_URL set to the Portal origin in .env
  *   - COSMOS_ENDPOINT set in .env
  */
 
 require("dotenv").config({ path: require("path").join(__dirname, "..", ".env") });
 const path = require("path");
-const { checkOutputExists, deployDashboard, persistToCosmos, deployProjectIndex } = require("./deployer");
+const { checkOutputExists, deployDashboard, persistToCosmos } = require("./deployer");
+const { dashboardUrl } = require("../lib/dashboardUrl");
 
 const ROOT_DIR = path.join(__dirname, "..");
 
@@ -62,12 +63,7 @@ async function main() {
   });
   console.log("Saved to Cosmos DB");
 
-  // Update the per-project index page
-  const indexUrl = await deployProjectIndex({
-    projectName,
-    currentMeeting: { meetingId, meetingDate },
-  });
-  console.log(`Project index updated: ${indexUrl}`);
+  console.log(`Project: ${dashboardUrl(process.env.DASHBOARD_BASE_URL, [projectName])}/`);
 }
 
 main().catch((err) => {

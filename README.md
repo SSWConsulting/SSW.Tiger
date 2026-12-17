@@ -120,7 +120,7 @@ cp .env.example .env
 # Edit .env and set:
 #   CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY)
 #   DASHBOARD_STORAGE_ACCOUNT=<your-storage-account>
-#   DASHBOARD_BASE_URL=dashboards.sswtiger.com
+#   DASHBOARD_BASE_URL=portal.sswtiger.com
 #   COSMOS_ENDPOINT=https://<your-cosmos>.documents.azure.com:443/
 
 # 3. Login to Azure (one-time, for dashboard deployment)

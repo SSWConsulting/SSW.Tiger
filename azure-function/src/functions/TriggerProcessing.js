@@ -7,8 +7,8 @@ const { meetingIdFromJoinUrl, latestOccurrenceTranscripts } = require("./meeting
  * Accepts a Teams meeting join URL, resolves it to Graph API IDs,
  * discovers available transcripts, and queues them for processing.
  *
- * This bypasses the automatic subject filter (e.g. "sprint" keyword)
- * and retains external participant checks for legacy public dashboards.
+ * This bypasses the automatic subject filter (e.g. "sprint" keyword).
+ * Meetings with external participants can be processed for the private Portal.
  *
  * GET is non-destructive (shows a confirmation page). Only POST enqueues.
  * Teams link previews, Defender Safe Links, and other URL scanners issue GETs,
