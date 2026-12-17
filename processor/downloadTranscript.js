@@ -616,7 +616,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime, previousL
   return { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed: true, invalidGroupId };
 }
 
-async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate) {
+async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate, transcriptEndDateTime) {
   const endpoint = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}/messages`;
   const transcriptTime = Date.parse(transcriptDate);
   log("debug", "Fetching participants for call session", { chatId, callId });
@@ -631,7 +631,8 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
     result = { ...retry, messages: [...retry.messages, ...result.messages] };
   }
   const { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed } = result;
-  const attendanceEndTime = callEndTime ?? lastRecordingTime;
+  // Transcript metadata provides the stop time. The chat event only signals availability.
+  const attendanceEndTime = callEndTime ?? lastRecordingTime ?? Date.parse(transcriptEndDateTime);
   if (lookupFailed) {
     log("warn", "Could not read the complete call time range", { chatId, callId });
   }
@@ -696,7 +697,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // Join and leave events have no callId. If the call end is missing, use the last recording event for this call.
+    // Join and leave events have no callId, so keep them within this call's known time range.
     if (
       eventType === "#microsoft.graph.membersJoinedEventMessageDetail" ||
       eventType === "#microsoft.graph.membersLeftEventMessageDetail"
@@ -1081,6 +1082,7 @@ async function main() {
         chatId,
         callId,
         transcriptDate,
+        transcriptMeta.endDateTime,
       );
       chatParticipants = chatResult.participants;
       participantLookupFailed = chatResult.lookupFailed === true;

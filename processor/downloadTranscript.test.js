@@ -96,7 +96,9 @@ describe("Graph participant lookup (#173)", () => {
       });
     });
 
-    const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
+    const result = await fetchActualParticipantsFromChat(
+      "token", "19:thread@thread.skype", "call-1", transcriptDate, "2026-12-15T05:25:00Z",
+    );
     assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "host"]);
     assert.equal(result.callStartTime.toISOString(), "2026-12-15T05:00:00.000Z");
     assert.equal(result.callEndTime.toISOString(), "2026-12-15T06:00:00.000Z");
@@ -580,7 +582,7 @@ describe("resolveMeetingSubject (organizer disabled)", () => {
 describe("external participants when publishing to the private Portal", () => {
   const vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Staff>Hello</v>\n";
 
-  function mockGraph(subject, transcript, missingEnd, missingChat) {
+  function mockGraph(subject, transcript, ending, missingChat) {
     const staff = { id: "staff", displayName: "Staff [SSW]", userIdentityType: "aadUser" };
     const guest = { id: "anonymous-ava", displayName: "Ava", userIdentityType: "anonymousGuest" };
     function event(type, timestamp, detail) {
@@ -591,24 +593,36 @@ describe("external participants when publishing to the private Portal", () => {
       };
     }
     const start = event("callStarted", "2026-12-15T23:40:00Z", {
-      callId: "call", initiator: { user: missingEnd ? { ...staff, id: "recorder" } : staff },
+      callId: "call", initiator: { user: ending === "call" ? staff : { ...staff, id: "caller" } },
     });
     globalThis.fetch = async (url) => {
       const path = new URL(url).pathname;
       if (path.endsWith("/token")) return Response.json({ access_token: "fake-token" });
       if (path.endsWith("/content")) return new Response(transcript);
       if (path.endsWith("/transcripts/transcript")) {
-        return Response.json({ callId: "call", createdDateTime: "2026-12-15T23:45:52Z" });
+        return Response.json({
+          callId: "call",
+          createdDateTime: "2026-12-15T23:45:52Z",
+          endDateTime: ending === "recording" ? "2026-12-16T00:30:00Z" : "2026-12-16T00:00:00Z",
+        });
       }
       if (path.endsWith("/messages")) {
-        if (missingEnd) {
-          return Response.json({ value: [
-            event("membersJoined", "2026-12-16T01:05:00Z", { members: [guest] }),
-            event("callStarted", "2026-12-16T01:00:00Z", { callId: "later-call" }),
-            event("callRecording", "2026-12-16T00:00:00Z", { callId: "call", callRecordingStatus: "ended" }),
+        if (ending !== "call") {
+          const mediaEvent = ending === "transcript"
+            ? event("callTranscript", "2026-12-16T00:30:00Z", { callId: "call" })
+            : event("callRecording", "2026-12-16T00:00:00Z", { callId: "call", callRecordingStatus: "ended" });
+          const events = [
+            event("membersJoined", "2026-12-16T00:20:00Z", { members: [guest] }),
             event("membersJoined", "2026-12-15T23:50:00Z", { members: [{ ...staff, id: "attendee" }] }),
+            event("membersLeft", "2026-12-15T23:49:00Z", { members: [{ ...staff, id: "early-leaver" }] }),
             start,
-          ] });
+            mediaEvent,
+          ];
+          if (ending === "transcript") {
+            events.push(event("callStarted", "2026-12-16T00:15:00Z", { callId: "later-call" }));
+          }
+          events.sort((a, b) => Date.parse(b.lastModifiedDateTime) - Date.parse(a.lastModifiedDateTime));
+          return Response.json({ value: events });
         }
         return Response.json({ value: [
           event("callEnded", "2026-12-16T00:00:00Z", {
@@ -632,10 +646,10 @@ describe("external participants when publishing to the private Portal", () => {
     };
   }
 
-  function downloadMeeting(t, { subject = "Monthly Management Sprint", missingEnd = false, missingChat = false } = {}) {
+  function downloadMeeting(t, { subject = "Monthly Management Sprint", ending = "call", missingChat = false } = {}) {
     const outputDir = mkdtempSync(join(tmpdir(), "tiger-notification-intake-"));
     t.after(() => rmSync(outputDir, { recursive: true, force: true }));
-    const args = [subject, vtt, missingEnd, missingChat].map((value) => JSON.stringify(value));
+    const args = [subject, vtt, ending, missingChat].map((value) => JSON.stringify(value));
     const preload = `(${mockGraph.toString()})(${args.join(",")})`;
     const child = spawnSync(process.execPath, [
       "--import", "data:text/javascript," + encodeURIComponent(preload),
@@ -669,10 +683,17 @@ describe("external participants when publishing to the private Portal", () => {
   });
 
   it("keeps attendees on the report and card lists when only the recording ends", (t) => {
-    const result = downloadMeeting(t, { missingEnd: true });
+    const result = downloadMeeting(t, { ending: "recording" });
     assert.equal(result.success, true);
-    assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "recorder"]);
-    assert.deepEqual(result.notificationParticipants.map(({ userId }) => userId), ["staff", "attendee", "recorder"]);
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "early-leaver", "caller"]);
+    assert.deepEqual(result.notificationParticipants.map(({ userId }) => userId), ["staff", "attendee", "early-leaver", "caller"]);
+  });
+
+  it("uses the transcript end time for attendance when there is no recording or call end", (t) => {
+    const result = downloadMeeting(t, { ending: "transcript" });
+    assert.equal(result.success, true);
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "early-leaver", "caller"]);
+    assert.deepEqual(result.notificationParticipants.map(({ userId }) => userId), ["staff", "attendee", "early-leaver", "caller"]);
   });
 
   it("falls back to notifying the organizer when attendance lookup cannot run", (t) => {
