@@ -2,7 +2,7 @@ name: Build Container
 
 on:
   push:
-    branches: [main, master]
+    branches: [master]
     paths:
       - 'Dockerfile'
       - 'processor/**'
@@ -76,7 +76,7 @@ jobs:
             type=sha,prefix=,format=short
             type=ref,event=branch
 
-      - name: Build and push
+      - name: Build processor image
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -87,6 +87,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Summary
+        if: github.event_name != 'pull_request'
         run: |
           echo "### Container Published" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY

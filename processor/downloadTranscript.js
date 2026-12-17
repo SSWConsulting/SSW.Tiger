@@ -611,7 +611,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
     }
     if (url && !url.startsWith("https://graph.microsoft.com/")) break;
   }
-  return { lookupFailed: true, invalidGroupId };
+  return { messages, lookupFailed: true, invalidGroupId };
 }
 
 async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate) {
@@ -625,13 +625,13 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
   let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
   if (result.invalidGroupId) {
     log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
-    result = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
+    const retry = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
+    result = { ...retry, messages: [...retry.messages, ...result.messages] };
   }
-  if (result.lookupFailed) {
+  const { messages, callStartTime, callEndTime, lookupFailed } = result;
+  if (lookupFailed) {
     log("warn", "Could not read the complete call time range", { chatId, callId });
-    return { participants: [], lookupFailed: true };
   }
-  const { messages, callStartTime, callEndTime } = result;
 
   // Collect unique participants from multiple event types
   const participantMap = new Map(); // Use Map to dedupe by ID
@@ -743,6 +743,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
     participants: participants.map((p) => p.displayName || p.userId),
   });
 
+  if (lookupFailed) return { participants, lookupFailed: true };
   return { participants, callStartTime: new Date(callStartTime), callEndTime: new Date(callEndTime) };
 }
 
@@ -1035,7 +1036,7 @@ async function main() {
   // before saving the transcript.
   let meetingSubject = null;
   let chatParticipants = [];
-  let participantLookupFailed = false;
+  let notificationParticipants;
 
   try {
     // Validate configuration (checks mock mode or Graph API config)
@@ -1070,6 +1071,7 @@ async function main() {
 
     // Get actual participants from chat messages
     const chatId = meeting.chatInfo?.threadId;
+    let participantLookupFailed = false;
     if (chatId && callId) {
       const chatResult = await fetchActualParticipantsFromChat(
         token,
@@ -1086,6 +1088,10 @@ async function main() {
         "No chatId or callId found, cannot fetch actual participants",
         { chatId, callId },
       );
+    }
+    if (participantLookupFailed) {
+      // Keep the organizer fallback without adding the organizer to the attendance record.
+      notificationParticipants = [{ userId: CONFIG.userId }, ...chatParticipants];
     }
 
     // Download transcript content early so VTT duration is available for all notification types
@@ -1143,13 +1149,6 @@ async function main() {
     // Save transcript to file (only reached if meeting passes all filters)
     const transcriptPath = await saveTranscript(content, filename);
 
-    // Fall back to the organizer when the call's attendance could not be verified.
-    if (participantLookupFailed) {
-      log("warn", "Participant lookup failed; notifying only the meeting organizer", {
-        meetingId: CONFIG.meetingId,
-      });
-    }
-
     // Output result as JSON to stdout (includes notification info)
     // transcriptId reflects the transcript actually processed — it differs
     // from GRAPH_TRANSCRIPT_ID when list recovery substituted a newer one.
@@ -1163,9 +1162,7 @@ async function main() {
       filename,
       meetingSubject: subject,
       participants: chatParticipants,
-      ...(participantLookupFailed && {
-        notificationParticipants: [{ userId: CONFIG.userId }],
-      }),
+      notificationParticipants,
       meetingDuration,
       invitees,
       vttInfo,
@@ -1194,6 +1191,7 @@ async function main() {
         : error.message,
       meetingSubject: meetingSubject || "",
       participants: chatParticipants,
+      notificationParticipants,
     };
     outputResult(errorOutput);
     process.exit(1);

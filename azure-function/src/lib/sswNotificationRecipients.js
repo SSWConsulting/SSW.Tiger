@@ -63,14 +63,25 @@ async function filterSswNotificationRecipients(participants, getToken) {
   const token = await getToken();
   const ids = [...candidates.keys()];
   const recipients = [];
-  // Limit parallel lookups and let the caller handle directory failures.
+  let firstLookupError;
+  // Limit parallel lookups and handle each recipient's result independently.
   for (let offset = 0; offset < ids.length; offset += 8) {
     const batch = ids.slice(offset, offset + 8);
-    const verified = await Promise.all(batch.map((id) => isSswAccount(token, id)));
+    const verified = await Promise.allSettled(batch.map((id) => isSswAccount(token, id)));
     for (const [index, id] of batch.entries()) {
-      if (verified[index]) recipients.push(candidates.get(id));
+      const result = verified[index];
+      if (result.status === "rejected") {
+        firstLookupError ??= result.reason;
+        console.warn("Skipping recipient after SSW directory lookup failed", {
+          userId: id,
+          error: String(result.reason),
+        });
+      } else if (result.value) {
+        recipients.push(candidates.get(id));
+      }
     }
   }
+  if (recipients.length === 0 && firstLookupError) throw firstLookupError;
   return recipients;
 }
 

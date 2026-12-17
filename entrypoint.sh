@@ -162,7 +162,7 @@ run_pipeline() {
         # erroring; fall back to notifying the meeting organizer ($GRAPH_USER_ID)
         # so a failure during transcript fetch is never silent.
         FAILED_SUBJECT=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingSubject || ''" 2>/dev/null || echo "")
-        CARD_RECIPIENTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).participants || [])" 2>/dev/null || echo "[]")
+        CARD_RECIPIENTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "const result = JSON.parse(require('fs').readFileSync('/dev/stdin').toString()); JSON.stringify(result.notificationParticipants ?? result.participants ?? [])" 2>/dev/null || echo "[]")
         if [ "$CARD_RECIPIENTS_JSON" = "[]" ] && [ -n "$GRAPH_USER_ID" ]; then
             CARD_RECIPIENTS_JSON="[{\"userId\":\"$GRAPH_USER_ID\"}]"
         fi

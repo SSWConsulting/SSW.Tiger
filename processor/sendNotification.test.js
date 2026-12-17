@@ -114,20 +114,34 @@ describe("Teams notification recipients", () => {
     assert.ok(!lookedUp.includes(id(8)));
   });
 
-  it("does not post with unknown recipients or when Graph verification fails", async (t) => {
+  it("does not post when no recipient can be verified", async (t) => {
     const { sent } = configure(t, { failingId: id(9) });
     CONFIG.notificationType = "completed";
     assert.deepEqual(await sendViaLogicApp([{ userId: id(7) }]), {
       success: true, recipientCount: 0, skipped: true,
     });
     await assert.rejects(
-      sendViaLogicApp([{ userId: id(1) }, { userId: id(9) }]),
+      sendViaLogicApp([{ userId: id(9) }]),
       /Graph HTTP 429/,
     );
     CONFIG.passwordProtected = true;
     CONFIG.dashboardPassword = "test-password";
     await assert.rejects(sendViaLogicApp([{ userId: id(7) }]), /no verified SSW recipients/);
     assert.deepEqual(sent, []);
+  });
+
+  it("sends the protected completion card to verified staff when another lookup fails", async (t) => {
+    const { sent, lookedUp } = configure(t, { failingId: id(9) });
+    CONFIG.notificationType = "completed";
+    CONFIG.passwordProtected = true;
+    CONFIG.dashboardPassword = "test-password";
+
+    assert.deepEqual(await sendViaLogicApp([{ userId: id(1) }, { userId: id(9) }]), {
+      success: true, recipientCount: 1,
+    });
+    assert.equal(lookedUp.filter((userId) => userId === id(9)).length, 3);
+    assert.deepEqual(sent.map(({ participants }) => participants), [[{ userId: id(1) }]]);
+    assert.equal(sent[0].dashboardPassword, "test-password");
   });
 
   it("retries a throttled Graph lookup before notifying everyone", async (t) => {

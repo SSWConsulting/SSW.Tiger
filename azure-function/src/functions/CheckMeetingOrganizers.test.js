@@ -114,6 +114,20 @@ describe("CheckMeetingOrganizers", () => {
     assert.equal(logicAppPosts.length, 1);
   });
 
+  it("alerts verified participants when a different participant lookup fails", async () => {
+    meetings = [{ id: "m", projectName: "p", meetingDate: "2026-10-16", teamsMeeting: teamsMeeting("deleted", "s") }];
+    const fetchUser = global.fetch;
+    global.fetch = async (url, options) =>
+      url.startsWith(`https://graph.microsoft.com/v1.0/users/${foreignId}?`)
+        ? new Response("", { status: 403 })
+        : fetchUser(url, options);
+
+    await handler({}, context);
+
+    assert.deepEqual(logicAppPosts.map(({ participants }) => participants), [[{ userId: staffId }]]);
+    assert.equal(patches.length, 1);
+  });
+
   it("does not mark the series when the Logic App fails, so tomorrow retries", async () => {
     users.uly = { accountEnabled: false, displayName: "Uly" };
     meetings = [{ id: "m", projectName: "p", meetingDate: "2026-10-16", teamsMeeting: teamsMeeting("uly", "s") }];

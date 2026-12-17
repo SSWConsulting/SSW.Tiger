@@ -39,17 +39,20 @@ jobs:
 
     steps:
       - name: Only release production from master
+        id: check_branch
         if: inputs.target == 'staging' && github.ref != 'refs/heads/master'
         run: |
           echo "::error::The staging target serves portal.sswtiger.com; run it from master (got ${GITHUB_REF})."
           exit 1
 
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
 
       - name: Set up Node.js
+        id: setup_node
         uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -59,17 +62,20 @@ jobs:
             portal/package-lock.json
 
       - name: Install application dependencies
+        id: install
         run: |
           npm ci --prefix azure-function
           npm ci --prefix portal
 
       - name: Test Function, Portal and release scripts
+        id: tests
         run: |
           node --test azure-function/src/functions/*.test.js
           npm test --prefix portal
           node --test scripts/portal-release.test.mjs
 
       - name: Check Azure deployment credentials
+        id: check_credentials
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
@@ -82,6 +88,7 @@ jobs:
           done
 
       - name: Azure login
+        id: azure_login
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -89,6 +96,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Preflight Function, Container Job and Portal
+        id: preflight
         run: |
           umask 077
           dir="$(mktemp -d "$RUNNER_TEMP/tiger-preflight.XXXXXX")"
@@ -126,6 +134,7 @@ jobs:
           NODE
 
       - name: Package Portal source
+        id: package_portal
         run: |
           node scripts/portal-release.mjs package "$RUNNER_TEMP/portal-src"
           (cd "$RUNNER_TEMP/portal-src" && zip -qr "$RUNNER_TEMP/portal.zip" .)
@@ -135,9 +144,11 @@ jobs:
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tiger-processor" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
+        id: setup_buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
+        id: registry_login
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -155,6 +166,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Deploy processor image
+        id: deploy_processor
         env:
           IMAGE: ${{ steps.image.outputs.name }}@${{ steps.processor.outputs.digest }}
         run: |
@@ -167,12 +179,14 @@ jobs:
             --container-name tiger-processor --image "$IMAGE" --output none
 
       - name: Deploy Azure Function
+        id: deploy_function
         uses: Azure/functions-action@v1
         with:
           app-name: ${{ env.FUNCTION_APP_NAME }}
           package: azure-function
 
       - name: Switch Function to the released processor and verify
+        id: verify_processor
         env:
           IMAGE: ${{ steps.image.outputs.name }}@${{ steps.processor.outputs.digest }}
         run: |
@@ -194,4 +208,64 @@ jobs:
           }
 
       - name: Deploy and verify Portal
+        id: deploy_portal
         run: node scripts/portal-release.mjs deploy "$RUNNER_TEMP/portal.zip"
+
+      - name: Write deployment summary
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOMES: |
+            Only release production from master|${{ steps.check_branch.outcome }}
+            Checkout repository|${{ steps.checkout.outcome }}
+            Set up Node.js|${{ steps.setup_node.outcome }}
+            Install application dependencies|${{ steps.install.outcome }}
+            Test Function, Portal and release scripts|${{ steps.tests.outcome }}
+            Check Azure deployment credentials|${{ steps.check_credentials.outcome }}
+            Azure login|${{ steps.azure_login.outcome }}
+            Preflight Function, Container Job and Portal|${{ steps.preflight.outcome }}
+            Package Portal source|${{ steps.package_portal.outcome }}
+            Set processor image name|${{ steps.image.outcome }}
+            Set up Docker Buildx|${{ steps.setup_buildx.outcome }}
+            Log in to GitHub Container Registry|${{ steps.registry_login.outcome }}
+            Build and push processor for this release|${{ steps.processor.outcome }}
+            Deploy processor image|${{ steps.deploy_processor.outcome }}|Processor job|Updated
+            Deploy Azure Function|${{ steps.deploy_function.outcome }}|Azure Function|Deployed
+            Switch Function to the released processor and verify|${{ steps.verify_processor.outcome }}|Processor image for queued runs|Verified
+            Deploy and verify Portal|${{ steps.deploy_portal.outcome }}|Portal|Deployed with revision and login redirect verified
+        run: |
+          node <<'NODE'
+          const { spawnSync } = require('node:child_process');
+          const { appendFileSync } = require('node:fs');
+          const env = process.env;
+          const commit = spawnSync('git', ['show', '-s', '--format=%s', env.REVISION], { encoding: 'utf8' });
+          // Escape Markdown punctuation so the link displays the original commit title.
+          const title = (commit.stdout?.trim() || 'View commit').replace(/[\\`*_[\]<>&~]/g, '\\$&');
+          const commitUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/commit/${env.REVISION}`;
+          const steps = env.STEP_OUTCOMES.trimEnd().split('\n').map(line => line.split('|'));
+          const failed = steps.find(([, outcome]) => outcome === 'failure');
+          const jobStatus = { success: 'Succeeded', failure: 'Failed', cancelled: 'Cancelled' };
+          const stepStatus = {
+            failure: 'Failed, live state unverified',
+            cancelled: 'Cancelled, live state unverified',
+            skipped: 'Skipped',
+          };
+
+          const lines = [
+            '### TIGER deployment',
+            '',
+            `- Target [\`${env.TARGET}\`](${env.PORTAL_ORIGIN})`,
+            `- Commit [${title}](${commitUrl})`,
+            `- Result **${jobStatus[env.JOB_STATUS] || env.JOB_STATUS}**`,
+          ];
+          if (failed) lines.push(`- Failed step **${failed[0]}**`);
+          lines.push('', '| Component | Result |', '| --- | --- |');
+          for (const [, outcome, component, success] of steps) {
+            if (!component) continue;
+            const result = outcome === 'success' ? success : (stepStatus[outcome] || 'Skipped');
+            lines.push(`| ${component} | ${result} |`);
+          }
+
+          appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+          NODE
