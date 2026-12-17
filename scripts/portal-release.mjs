@@ -100,6 +100,7 @@ export function infrastructureParameters(config) {
     portalOrigin: config.origin, legacyHosts: config.legacyHosts,
     identityServerIssuer: config.issuer, oidcClientId: 'ssw-tiger-portal', apiAudience: 'tiger',
     cosmosAccountName: config.cosmos, dashboardStorageAccountName: config.storage,
+    ...(config.target === 'test' ? { transcriptStorageAccountName: 'satigertest' } : {}),
     dashboardContainer: 'reports', managedIdentityName: `id-tiger-${config.target}`,
     sharedPlanName: config.plan, sharedPlanResourceGroup: config.planResourceGroup,
     manageRoleAssignments: config.manageRoles, bindCustomDomains: false,

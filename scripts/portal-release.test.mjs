@@ -19,6 +19,7 @@ const revision = 'a'.repeat(40);
 test('release rejects cross-environment apps, origins, issuers and invalid operations', () => {
   const config = releaseConfig(env);
   assert.equal(infrastructureParameters(config).parameters.environment.value, 'test');
+  assert.equal(infrastructureParameters(config).parameters.transcriptStorageAccountName.value, 'satigertest');
   assert.equal(infrastructureParameters(config).parameters.bindCustomDomains.value, false);
   for (const changes of [
     { TARGET: 'production' }, { OPERATION: 'anything' }, { PORTAL_APP_NAME: 'app-tiger-portal-staging' },
@@ -30,6 +31,7 @@ test('release rejects cross-environment apps, origins, issuers and invalid opera
   assert.equal(staging.storage, 'satigerstagingweb');
   assert.equal(staging.legacyHosts, '', 'the staging Portal does not handle legacy hosts');
   assert.equal(infrastructureParameters(staging).parameters.managedIdentityName.value, 'id-tiger-staging');
+  assert.equal(infrastructureParameters(staging).parameters.transcriptStorageAccountName, undefined);
 });
 
 test('preflight refuses wrong storage, shared plan, runtime or build configuration', () => {
