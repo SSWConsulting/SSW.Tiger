@@ -49,9 +49,9 @@ Use `.env.example` as the configuration reference. Keep local `.env` files untra
 
 Azure data access uses managed identity in hosting and `DefaultAzureCredential` for local development. The runtime identity needs read access to reports and meeting metadata, and write access to sessions and users.
 
-Changing the Portal origin does not migrate historical reports or remove public copies. The processor's `DASHBOARD_BASE_URL` and `DASHBOARD_CONTAINER` determine where new reports are linked and stored. The pipeline does not publish a root project listing in either container; the authenticated Portal generates it on request. Existing `$web` reports require a separate migration; `scripts/migrate-reports.js` provides copy/verification and manifest-based cleanup. Deployment, migration and acceptance records are maintained outside this repository.
+New reports are stored in the private `reports` container and linked through the Portal origin configured by `DASHBOARD_BASE_URL`. The authenticated Portal generates project and meeting lists on request. For historical `$web` reports, `scripts/migrate-reports.js` provides copy, verification and manifest-based cleanup. Historical report redirects are managed separately. To manage a password on a historical `$web` copy, explicitly set `DASHBOARD_CONTAINER=$web` for the security command.
 
-The staging pipeline targets `portal.sswtiger.com` and the private `reports` container for new processing. Historical reports remain in `$web` and keep their existing URLs. This configuration change does not copy, delete or redirect historical reports. Apply both settings to the Function App and Container App Job; the deployed Function must also forward `DASHBOARD_CONTAINER` in its execution environment override.
+The staging pipeline targets `portal.sswtiger.com` and the private `reports` container. Apply both settings to the Function App and Container App Job. The Function forwards `DASHBOARD_CONTAINER` when overriding the job environment.
 
 ## Local development
 

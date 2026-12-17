@@ -56,6 +56,12 @@ describe("buildJobEnv", () => {
     assert.deepEqual(names.filter((n) => n.startsWith("TRANSCRIPT_HUB")), []);
   });
 
+  it("defaults to the Portal reports container and forwards explicit configuration", () => {
+    const container = (env) => buildJobEnv({ ...args, env }).find(({ name }) => name === "DASHBOARD_CONTAINER").value;
+    assert.equal(container({}), "reports");
+    assert.equal(container({ DASHBOARD_CONTAINER: "$web" }), "$web");
+  });
+
   it("re-declares every env var the job template sets", () => {
     const built = new Set(
       buildJobEnv({ ...args, env: { TRANSCRIPT_HUB_REPO: "o/r" } }).map((e) => e.name),

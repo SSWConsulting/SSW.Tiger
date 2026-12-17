@@ -29,7 +29,7 @@ param dashboardStorageAccountName string
 
 @description('Dashboard hostname (or HTTPS origin) used to build deployed dashboard URLs')
 param dashboardBaseUrl string
-param dashboardContainer string = '$web'
+param dashboardContainer string
 
 @description('Cosmos DB endpoint for meeting metadata persistence')
 param cosmosEndpoint string = ''

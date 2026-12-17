@@ -9,7 +9,6 @@ const {
   fetchTranscriptMetadata,
   fetchActualParticipantsFromChat,
   downloadTranscriptContent,
-  hasExternalParticipants,
   resolveMeetingSubject,
   parseSubject,
   CONFIG,
@@ -133,7 +132,7 @@ describe("Graph participant lookup (#173)", () => {
     assert.equal(fetchMock.mock.callCount(), 4);
   });
 
-  it("marks the lookup incomplete while retaining known participants for filtering", async (t) => {
+  it("does not return an attendance list without the target call start", async (t) => {
     t.mock.method(global, "fetch", async () => jsonResponse(200, {
       value: [
         ended,
@@ -144,11 +143,10 @@ describe("Graph participant lookup (#173)", () => {
     }));
 
     const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
-    assert.equal(result.lookupFailed, true);
-    assert.deepEqual(result.participants.map(({ userId }) => userId), ["only-recording-user"]);
+    assert.deepEqual(result, { participants: [], lookupFailed: true });
   });
 
-  it("detects an external join after recording stops when the call end is missing", async (t) => {
+  it("does not attribute later joins and leaves to a call with no end event", async (t) => {
     t.mock.method(global, "fetch", async () => jsonResponse(200, {
       value: [
         event("membersLeft", "05:40:00", { members: [{ id: "staff" }] }),
@@ -160,12 +158,10 @@ describe("Graph participant lookup (#173)", () => {
     }));
 
     const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
-    assert.equal(result.lookupFailed, true);
-    assert.equal(hasExternalParticipants(result.participants), true);
-    assert.deepEqual(result.participants.map(({ userId }) => userId).sort(), ["guest", "host", "staff"]);
+    assert.deepEqual(result, { participants: [], lookupFailed: true });
   });
 
-  it("keeps the known call start when a later page and the narrowed lookup fail", async (t) => {
+  it("does not return partial attendance after a later page and the narrowed lookup fail", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     t.mock.method(global, "fetch", async (url) => {
       const filter = new URL(url).searchParams.get("$filter");
@@ -176,8 +172,7 @@ describe("Graph participant lookup (#173)", () => {
     });
 
     const result = await pumpUntilSettled(t, fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate));
-    assert.equal(result.lookupFailed, true);
-    assert.equal(hasExternalParticipants(result.participants), true);
+    assert.deepEqual(result, { participants: [], lookupFailed: true });
   });
 });
 
@@ -616,7 +611,7 @@ describe("external participants when publishing to the private Portal", () => {
     };
   }
 
-  function downloadMeeting(t, { container, subject = "Monthly Management Sprint", missingEnd = false }) {
+  function downloadMeeting(t, { subject = "Monthly Management Sprint", missingEnd = false } = {}) {
     const outputDir = mkdtempSync(join(tmpdir(), "tiger-notification-intake-"));
     t.after(() => rmSync(outputDir, { recursive: true, force: true }));
     const args = [subject, vtt, missingEnd].map((value) => JSON.stringify(value));
@@ -629,7 +624,6 @@ describe("external participants when publishing to the private Portal", () => {
       timeout: 5000,
       env: {
         ...process.env,
-        DASHBOARD_CONTAINER: container,
         GRAPH_CLIENT_ID: "client",
         GRAPH_CLIENT_SECRET: "secret",
         GRAPH_TENANT_ID: "tenant",
@@ -647,41 +641,24 @@ describe("external participants when publishing to the private Portal", () => {
   }
 
   it("saves the transcript and retains the full attendance data for private reports", (t) => {
-    const result = downloadMeeting(t, { container: "reports" });
+    const result = downloadMeeting(t);
     assert.equal(result.success, true);
     assert.ok(result.participants.some((p) => p.userIdentityType === "anonymousGuest"));
     assert.equal(readFileSync(result.transcriptPath, "utf8"), vtt);
   });
 
   it("allows a private report with no end event and only notifies the organizer", (t) => {
-    const result = downloadMeeting(t, { container: "reports", missingEnd: true });
+    const result = downloadMeeting(t, { missingEnd: true });
     assert.equal(result.success, true);
     assert.deepEqual(result.participants, []);
     assert.deepEqual(result.notificationParticipants, [{ userId: "staff" }]);
   });
 
   it("keeps the subject filter and supplies invitee IDs for verified skip notifications", (t) => {
-    const result = downloadMeeting(t, { container: "reports", subject: "Monthly Management" });
+    const result = downloadMeeting(t, { subject: "Monthly Management" });
     assert.equal(result.skipped, true);
     assert.equal(result.skipReason, "subjectFilter");
     assert.deepEqual(result.participants, [{ userId: "staff" }, { userId: "external" }]);
   });
 
-  it("preserves the external participant check for legacy public reports", (t) => {
-    const result = downloadMeeting(t, { container: "$web" });
-    assert.equal(result.skipped, true);
-    assert.match(result.reason, /external participants/);
-  });
-
-  it("preserves the no-end external participant check for the default destination", (t) => {
-    const result = downloadMeeting(t, { missingEnd: true });
-    assert.equal(result.skipped, true);
-    assert.match(result.reason, /external participants/);
-  });
-
-  it("preserves the external participant check for other destinations", (t) => {
-    const result = downloadMeeting(t, { container: "custom-destination" });
-    assert.equal(result.skipped, true);
-    assert.match(result.reason, /external participants/);
-  });
 });

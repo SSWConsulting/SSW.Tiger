@@ -39,8 +39,6 @@
 const fs = require("fs").promises;
 const path = require("path");
 const { log } = require("../lib/logger");
-const { dashboardContainerName } = require("../lib/dashboardBlob");
-const { SSW_TENANT_ID } = require("../azure-function/src/lib/sswNotificationRecipients");
 const { sanitizeId } = require("../lib/sanitize");
 const cosmos = require("../lib/cosmosClient");
 
@@ -66,8 +64,6 @@ const CONFIG = {
   skipSubjectFilter: process.env.SKIP_SUBJECT_FILTER === "true",
   // Subject passed to TriggerProcessing, for meetings Graph returns without one
   subjectOverride: (process.env.MEETING_SUBJECT_OVERRIDE || "").trim(),
-  // SSW tenant ID for filtering external meetings
-  sswTenantId: SSW_TENANT_ID,
 };
 
 /**
@@ -615,7 +611,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
     }
     if (url && !url.startsWith("https://graph.microsoft.com/")) break;
   }
-  return { messages, callStartTime, callEndTime, lookupFailed: true, invalidGroupId };
+  return { lookupFailed: true, invalidGroupId };
 }
 
 async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate) {
@@ -629,16 +625,11 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
   let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
   if (result.invalidGroupId) {
     log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
-    const narrowerResult = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
-    result = {
-      ...narrowerResult,
-      messages: result.messages.concat(narrowerResult.messages),
-      callStartTime: narrowerResult.callStartTime ?? result.callStartTime,
-      callEndTime: narrowerResult.callEndTime ?? result.callEndTime,
-    };
+    result = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
   }
   if (result.lookupFailed) {
     log("warn", "Could not read the complete call time range", { chatId, callId });
+    return { participants: [], lookupFailed: true };
   }
   const { messages, callStartTime, callEndTime } = result;
 
@@ -702,13 +693,13 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // Join and leave events have no callId. With no end event, keep evidence from the call start onward.
+    // Join and leave events have no callId, so use the confirmed call boundaries.
     if (
       eventType === "#microsoft.graph.membersJoinedEventMessageDetail" ||
       eventType === "#microsoft.graph.membersLeftEventMessageDetail"
     ) {
       const eventTime = Date.parse(msg.createdDateTime);
-      const isInTimeRange = eventTime >= callStartTime && (callEndTime === undefined || eventTime <= callEndTime);
+      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
@@ -746,9 +737,6 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
   }
 
   const participants = Array.from(participantMap.values());
-
-  // Keep participant evidence for the external-attendee filter when the lookup is incomplete.
-  if (result.lookupFailed) return { participants, lookupFailed: true };
 
   log("info", `Found ${participants.length} participants for call session`, {
     callId,
@@ -1040,127 +1028,6 @@ function matchesMeetingFilter(subject) {
   }
 }
 
-/**
- * Check if a person is external (non-SSW)
- * Unified check for both meeting invitees and call participants
- * @param {Object} person - Person object with optional fields: upn, displayName, tenantId, userIdentityType, role
- * @returns {{isExternal: boolean, reason: string}}
- */
-function isExternalPerson(person) {
-  // Check 1: UPN contains "client" (case insensitive) - for invitees
-  if (person.upn && person.upn.toLowerCase().includes("client")) {
-    return {
-      isExternal: true,
-      reason: `UPN contains 'client': ${person.upn}`,
-    };
-  }
-
-  // Check 2: Non-AAD user type (anonymousGuest, personalMicrosoftAccountUser, etc.)
-  if (person.userIdentityType && person.userIdentityType !== "aadUser") {
-    return {
-      isExternal: true,
-      reason: `Non-AAD user type: ${person.userIdentityType}`,
-    };
-  }
-
-  // Check 3: Different tenant
-  if (person.tenantId && person.tenantId !== CONFIG.sswTenantId) {
-    return {
-      isExternal: true,
-      reason: `Different tenantId: ${person.displayName || person.upn || person.userId}`,
-    };
-  }
-
-  // Check 4: displayName doesn't include "SSW" (only if present and non-empty)
-  // Skip if displayName is null/undefined/empty to avoid false positives
-  if (
-    person.displayName &&
-    person.displayName.trim() !== "" &&
-    !person.displayName.toUpperCase().includes("SSW")
-  ) {
-    return {
-      isExternal: true,
-      reason: `displayName doesn't include 'SSW': ${person.displayName}`,
-    };
-  }
-
-  return { isExternal: false, reason: "" };
-}
-
-/**
- * Check if meeting has external participants based on meeting invite list (organizer + attendees)
- * @param {Object} meeting - Meeting object from Graph API
- * @returns {{hasExternal: boolean, reason: string}} result with reason if external found
- */
-function checkMeetingInviteesForExternal(meeting) {
-  const invitees = [];
-
-  // Add organizer
-  if (meeting.participants?.organizer) {
-    const org = meeting.participants.organizer;
-    invitees.push({
-      role: "organizer",
-      upn: org.upn || "",
-      displayName: org.identity?.user?.displayName || "",
-      tenantId: org.identity?.user?.tenantId || "",
-    });
-  }
-
-  // Add attendees
-  if (meeting.participants?.attendees) {
-    for (const att of meeting.participants.attendees) {
-      invitees.push({
-        role: "attendee",
-        upn: att.upn || "",
-        displayName: att.identity?.user?.displayName || "",
-        tenantId: att.identity?.user?.tenantId || "",
-      });
-    }
-  }
-
-  log("debug", "Checking meeting invitees for external users", {
-    inviteeCount: invitees.length,
-    invitees: invitees.map((i) => ({
-      role: i.role,
-      upn: i.upn,
-      displayName: i.displayName,
-    })),
-  });
-
-  for (const invitee of invitees) {
-    const check = isExternalPerson(invitee);
-    if (check.isExternal) {
-      log("info", `Found external invitee: ${check.reason}`, {
-        role: invitee.role,
-      });
-      return { hasExternal: true, reason: check.reason };
-    }
-  }
-
-  return { hasExternal: false, reason: "" };
-}
-
-/**
- * Check if meeting has external participants from chat messages
- * @param {Array} participants - Array of {userId, displayName, tenantId, userIdentityType}
- * @returns {boolean} true if any external participant found
- */
-function hasExternalParticipants(participants) {
-  if (!participants || participants.length === 0) {
-    return false; // No participants = can't determine, allow through
-  }
-
-  for (const p of participants) {
-    const check = isExternalPerson(p);
-    if (check.isExternal) {
-      log("info", `Found external participant: ${check.reason}`);
-      return true;
-    }
-  }
-
-  return false;
-}
-
 async function main() {
   // Track meeting context for error reporting. Hoisted to the outer scope so
   // that the catch block below can surface them in the error output, allowing
@@ -1239,28 +1106,6 @@ async function main() {
       formatted: meetingDuration,
     });
 
-    // Only the Portal's private reports container can accept meetings with external attendees.
-    if (dashboardContainerName() !== "reports") {
-      const inviteeCheck = checkMeetingInviteesForExternal(meeting);
-      if (inviteeCheck.hasExternal) {
-        outputResult({
-          skipped: true,
-          reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
-          meetingDuration,
-        });
-        process.exit(0);
-      }
-
-      if (hasExternalParticipants(chatParticipants)) {
-        outputResult({
-          skipped: true,
-          reason: `Meeting has external participants (non-SSW): "${subject}"`,
-          meetingDuration,
-        });
-        process.exit(0);
-      }
-    }
-
     if (CONFIG.skipSubjectFilter) {
       log("info", "Subject filter skipped (manual trigger)", { subject });
     } else if (!matchesMeetingFilter(subject)) {
@@ -1298,7 +1143,7 @@ async function main() {
     // Save transcript to file (only reached if meeting passes all filters)
     const transcriptPath = await saveTranscript(content, filename);
 
-    // On lookup failure, send cards to the organizer and use the evidence above for filtering.
+    // Fall back to the organizer when the call's attendance could not be verified.
     if (participantLookupFailed) {
       log("warn", "Participant lookup failed; notifying only the meeting organizer", {
         meetingId: CONFIG.meetingId,
@@ -1317,7 +1162,7 @@ async function main() {
       meetingDate,
       filename,
       meetingSubject: subject,
-      participants: participantLookupFailed ? [] : chatParticipants,
+      participants: chatParticipants,
       ...(participantLookupFailed && {
         notificationParticipants: [{ userId: CONFIG.userId }],
       }),
@@ -1348,7 +1193,7 @@ async function main() {
         ? `[${meetingSubject}] ${error.message}`
         : error.message,
       meetingSubject: meetingSubject || "",
-      participants: participantLookupFailed ? [] : chatParticipants,
+      participants: chatParticipants,
     };
     outputResult(errorOutput);
     process.exit(1);
@@ -1375,9 +1220,6 @@ module.exports = {
   extractProjectName,
   generateFilename,
   matchesMeetingFilter,
-  isExternalPerson,
-  checkMeetingInviteesForExternal,
-  hasExternalParticipants,
   detectVttSpeakerLabels,
   extractInviteeNames,
   validateConfig,
