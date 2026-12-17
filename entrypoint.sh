@@ -213,6 +213,8 @@ run_pipeline() {
     PROJECT_NAME=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).displayName")
     MEETING_SUBJECT=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingSubject")
     PARTICIPANTS_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).participants || [])")
+    local card_participants_json
+    card_participants_json=$(echo "$DOWNLOAD_RESULT" | node -pe "const result = JSON.parse(require('fs').readFileSync('/dev/stdin').toString()); JSON.stringify(result.notificationParticipants ?? result.participants ?? [])")
     MEETING_DURATION=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).meetingDuration || ''")
     INVITEES_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).invitees || [])")
     VTT_INFO_JSON=$(echo "$DOWNLOAD_RESULT" | node -pe "JSON.stringify(JSON.parse(require('fs').readFileSync('/dev/stdin').toString()).vttInfo || {})")
@@ -234,7 +236,7 @@ run_pipeline() {
         export NOTIFICATION_TYPE="started"
         # CANCEL_URL and JOB_EXECUTION_ID are passed from Azure Function
         # They will be included in the notification payload for the Cancel button
-        node processor/sendNotification.js >/dev/null || log "warn" "Started notification failed"
+        PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null || log "warn" "Started notification failed"
     fi
 
     # Step 3: Process transcript
@@ -300,7 +302,7 @@ run_pipeline() {
         export DASHBOARD_PASSWORD="$DASHBOARD_PASSWORD"
         if [ "$PASSWORD_PROTECTED" = "true" ]; then
             set +e
-            node processor/sendNotification.js >/dev/null
+            PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null
             COMPLETED_NOTIFICATION_EXIT_CODE=$?
             set -e
             if [ "$COMPLETED_NOTIFICATION_EXIT_CODE" -ne 0 ]; then
@@ -309,7 +311,7 @@ run_pipeline() {
                 exit 1
             fi
         else
-            node processor/sendNotification.js >/dev/null || log "warn" "Completed notification failed"
+            PARTICIPANTS_JSON="$card_participants_json" node processor/sendNotification.js >/dev/null || log "warn" "Completed notification failed"
         fi
     fi
 }

@@ -532,32 +532,109 @@ async function recoverTranscriptFromList(token) {
   return newest;
 }
 
-async function fetchActualParticipantsFromChat(token, chatId, callId) {
-  // Fetch chat messages and extract actual participants for a specific call session
-  // Sources: recording initiator + meeting starter + members joined/left + call ended participants
-  // Events with callId filtered directly; membersJoined/Left use time range (no callId in those events)
-  // Deduped by userId
-  const graphUrl = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}/messages?$top=50`;
+async function fetchChatMessagePage(token, graphUrl) {
+  let invalidGroupId = false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let delayMs = 1000;
+    try {
+      const response = await fetch(graphUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.ok) {
+        return { page: await response.json() };
+      }
 
+      if (response.status === 429) {
+        const retryAfterSeconds = Number(response.headers.get("Retry-After"));
+        if (retryAfterSeconds > 0) delayMs = retryAfterSeconds * 1000;
+      }
+      const errorText = await response.text();
+      invalidGroupId ||= response.status === 400 && errorText.includes("Group Id must be in GUID format");
+      log("warn", `Failed to fetch chat messages: ${response.status}`, { attempt, error: errorText });
+    } catch (error) {
+      log("warn", "Failed to read chat messages from Graph", {
+        attempt,
+        error: error.message,
+      });
+    }
+    if (attempt === 1) {
+      log("warn", "Retrying Graph chat messages lookup", { delayMs });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return { invalidGroupId };
+}
+
+const CHAT_LOOKUP_PAGE_LIMIT = 25;
+
+async function readCallMessages(token, endpoint, callId, earliestTime) {
+  const query = new URLSearchParams({
+    $top: "20",
+    $orderby: "lastModifiedDateTime desc",
+    $filter: `lastModifiedDateTime gt ${new Date(earliestTime).toISOString()}`,
+  });
+  let url = `${endpoint}?${query}`;
+  let callStartTime;
+  let callEndTime;
+  let invalidGroupId = false;
+  const messages = [];
+  // 找不到通话边界时限制请求次数，避免重跑旧会议时遍历整个频道。
+  for (let pageCount = 0; url && pageCount < CHAT_LOOKUP_PAGE_LIMIT; pageCount++) {
+    const result = await fetchChatMessagePage(token, url);
+    if (!result.page) {
+      invalidGroupId = result.invalidGroupId;
+      break;
+    }
+    const { page } = result;
+
+    const events = page.value || [];
+    messages.push(...events);
+    for (const event of events) {
+      if (event.eventDetail?.callId !== callId) continue;
+      const timestamp = Date.parse(event.createdDateTime);
+      if (!Number.isFinite(timestamp)) continue;
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callStartedEventMessageDetail") {
+        callStartTime = Math.min(callStartTime ?? timestamp, timestamp);
+      }
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callEndedEventMessageDetail") {
+        callEndTime = Math.max(callEndTime ?? timestamp, timestamp);
+      }
+    }
+
+    url = page["@odata.nextLink"];
+    // 后续消息的修改时间早于通话开始时，其创建时间也早于通话开始。
+    const oldestModified = Date.parse(events.at(-1)?.lastModifiedDateTime);
+    if (
+      callStartTime > earliestTime && callEndTime >= callStartTime &&
+      (!url || oldestModified < callStartTime)
+    ) {
+      return { messages, callStartTime, callEndTime };
+    }
+    if (url && !url.startsWith("https://graph.microsoft.com/")) break;
+  }
+  return { messages, callStartTime, callEndTime, lookupFailed: true, invalidGroupId };
+}
+
+async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate) {
+  const endpoint = `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(chatId)}/messages`;
+  const transcriptTime = Date.parse(transcriptDate);
   log("debug", "Fetching participants for call session", { chatId, callId });
 
-  const response = await fetch(graphUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  if (!Number.isFinite(transcriptTime)) return { participants: [], lookupFailed: true };
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    log("warn", `Failed to fetch chat messages: ${response.status}`, {
-      error: errorText,
-    });
-    return []; // Return empty array on failure, don't block the pipeline
+  const hourMs = 60 * 60 * 1000;
+  let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
+  let messages = result.messages;
+  if (result.invalidGroupId) {
+    log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
+    result = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
+    messages = messages.concat(result.messages);
   }
-
-  const data = await response.json();
-  const messages = data.value || [];
+  if (result.lookupFailed) {
+    log("warn", "Could not read the complete call time range", { chatId, callId });
+  }
+  const { callStartTime, callEndTime } = result;
 
   // Collect unique participants from multiple event types
   const participantMap = new Map(); // Use Map to dedupe by ID
@@ -583,32 +660,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
     }
   }
 
-  // First pass: find the time range for this call session (for membersJoined/Left filtering)
-  let callStartTime = null;
-  let callEndTime = null;
-
-  for (const msg of messages) {
-    const eventType = msg.eventDetail?.["@odata.type"];
-    const eventCallId = msg.eventDetail?.callId;
-
-    if (eventCallId === callId) {
-      if (eventType === "#microsoft.graph.callStartedEventMessageDetail") {
-        callStartTime = new Date(msg.createdDateTime);
-      }
-      if (eventType === "#microsoft.graph.callEndedEventMessageDetail") {
-        callEndTime = new Date(msg.createdDateTime);
-      }
-      // Use last recording event as fallback end time (recording may stop before call ends)
-      if (eventType === "#microsoft.graph.callRecordingEventMessageDetail") {
-        const recordingTime = new Date(msg.createdDateTime);
-        if (!callEndTime || recordingTime > callEndTime) {
-          callEndTime = recordingTime;
-        }
-      }
-    }
-  }
-
-  // Second pass: collect participants from events
+  // 用实际通话边界识别没有 callId 的入会和离会事件。
   for (const msg of messages) {
     const eventType = msg.eventDetail?.["@odata.type"];
     const eventCallId = msg.eventDetail?.callId;
@@ -648,10 +700,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
 
     // 3. membersJoinedEventMessageDetail - people who joined (no callId, use time range)
     if (eventType === "#microsoft.graph.membersJoinedEventMessageDetail") {
-      const isInTimeRange =
-        callStartTime &&
-        eventTime >= callStartTime &&
-        (!callEndTime || eventTime <= callEndTime);
+      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
@@ -670,10 +719,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
 
     // 4. membersLeftEventMessageDetail - people who left (no callId, use time range)
     if (eventType === "#microsoft.graph.membersLeftEventMessageDetail") {
-      const isInTimeRange =
-        callStartTime &&
-        eventTime >= callStartTime &&
-        (!callEndTime || eventTime <= callEndTime);
+      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
@@ -712,12 +758,15 @@ async function fetchActualParticipantsFromChat(token, chatId, callId) {
 
   const participants = Array.from(participantMap.values());
 
+  // 读取不完整时保留已确认的参会者供外部人员检查，卡片仍只发给组织者。
+  if (result.lookupFailed) return { participants, lookupFailed: true };
+
   log("info", `Found ${participants.length} participants for call session`, {
     callId,
     participants: participants.map((p) => p.displayName || p.userId),
   });
 
-  return { participants, callStartTime, callEndTime };
+  return { participants, callStartTime: new Date(callStartTime), callEndTime: new Date(callEndTime) };
 }
 
 /**
@@ -1130,6 +1179,7 @@ async function main() {
   // before saving the transcript.
   let meetingSubject = null;
   let chatParticipants = [];
+  let participantLookupFailed = false;
 
   try {
     // Validate configuration (checks mock mode or Graph API config)
@@ -1169,9 +1219,12 @@ async function main() {
         token,
         chatId,
         callId,
+        transcriptDate,
       );
       chatParticipants = chatResult.participants;
+      participantLookupFailed = chatResult.lookupFailed === true;
     } else {
+      participantLookupFailed = true;
       log(
         "warn",
         "No chatId or callId found, cannot fetch actual participants",
@@ -1259,6 +1312,13 @@ async function main() {
     // Save transcript to file (only reached if meeting passes all filters)
     const transcriptPath = await saveTranscript(content, filename);
 
+    // 查人失败时只给组织者发卡片，参会者筛选仍使用实际查询结果。
+    if (participantLookupFailed) {
+      log("warn", "Participant lookup failed; notifying only the meeting organizer", {
+        meetingId: CONFIG.meetingId,
+      });
+    }
+
     // Output result as JSON to stdout (includes notification info)
     // transcriptId reflects the transcript actually processed — it differs
     // from GRAPH_TRANSCRIPT_ID when list recovery substituted a newer one.
@@ -1271,7 +1331,10 @@ async function main() {
       meetingDate,
       filename,
       meetingSubject: subject,
-      participants: chatParticipants,
+      participants: participantLookupFailed ? [] : chatParticipants,
+      ...(participantLookupFailed && {
+        notificationParticipants: [{ userId: CONFIG.userId }],
+      }),
       meetingDuration,
       invitees,
       vttInfo,
@@ -1299,7 +1362,7 @@ async function main() {
         ? `[${meetingSubject}] ${error.message}`
         : error.message,
       meetingSubject: meetingSubject || "",
-      participants: chatParticipants,
+      participants: participantLookupFailed ? [] : chatParticipants,
     };
     outputResult(errorOutput);
     process.exit(1);

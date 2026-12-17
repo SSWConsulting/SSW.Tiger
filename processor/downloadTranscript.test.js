@@ -3,6 +3,7 @@ const { describe, it, beforeEach, afterEach } = require("node:test");
 
 const {
   fetchTranscriptMetadata,
+  fetchActualParticipantsFromChat,
   downloadTranscriptContent,
   resolveMeetingSubject,
   parseSubject,
@@ -50,6 +51,93 @@ function jsonResponse(status, body) {
 function hoursAgo(h) {
   return new Date(Date.now() - h * 60 * 60 * 1000).toISOString();
 }
+
+describe("Graph participant lookup (#173)", () => {
+  const transcriptDate = "2026-12-15T05:10:00Z";
+  const endpoint = "https://graph.microsoft.com/v1.0/chats/19%3Athread%40thread.skype/messages";
+  const nextPage = endpoint + "?$skiptoken=next";
+  const event = (type, time, details) => ({
+    createdDateTime: `2026-12-15T${time}Z`,
+    lastModifiedDateTime: `2026-12-15T${time}Z`,
+    eventDetail: { "@odata.type": `#microsoft.graph.${type}EventMessageDetail`, ...details },
+  });
+
+  const started = event("callStarted", "05:00:00", {
+    callId: "call-1",
+    initiator: { user: { id: "host" } },
+  });
+  const ended = event("callEnded", "06:00:00", { callId: "call-1" });
+  const older = event("membersLeft", "04:55:00", { members: [{ id: "unrelated-older" }] });
+
+  it("follows Graph pagination until it has covered the target call", async (t) => {
+    const fetchMock = t.mock.method(global, "fetch", async (url) => {
+      if (url === nextPage) {
+        return jsonResponse(200, {
+          value: [started, older],
+          "@odata.nextLink": endpoint + "?$skiptoken=older",
+        });
+      }
+      return jsonResponse(200, {
+        value: [
+          event("callStarted", "07:00:00", { callId: "later" }),
+          ended,
+          event("membersJoined", "05:30:00", { members: [{ id: "attendee" }] }),
+        ],
+        "@odata.nextLink": nextPage,
+      });
+    });
+
+    const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "host"]);
+    assert.equal(result.callStartTime.toISOString(), "2026-12-15T05:00:00.000Z");
+    assert.equal(result.callEndTime.toISOString(), "2026-12-15T06:00:00.000Z");
+    const urls = fetchMock.mock.calls.map(({ arguments: [url] }) => url);
+    assert.equal(urls.length, 2);
+    assert.equal(urls[1], nextPage);
+  });
+
+  it("retries the same page and narrows the time filter after a repeated groupId error", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fetchMock = t.mock.method(global, "fetch", async (url) => {
+      const filter = new URL(url).searchParams.get("$filter");
+      if (filter.endsWith("04:10:00.000Z")) {
+        return jsonResponse(200, { value: [ended, started] });
+      }
+      return jsonResponse(400, "Group Id must be in GUID format");
+    });
+
+    const result = await pumpUntilSettled(t, fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate));
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["host"]);
+    const urls = fetchMock.mock.calls.map(({ arguments: [url] }) => url);
+    assert.equal(urls.length, 3);
+    assert.equal(urls[0], urls[1]);
+    assert.equal(new URL(urls[0]).searchParams.get("$filter"), "lastModifiedDateTime gt 2026-12-14T23:10:00.000Z");
+  });
+
+  it("reports failure after both time ranges fail twice", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fetchMock = t.mock.method(global, "fetch", async () =>
+      jsonResponse(400, "Group Id must be in GUID format"));
+
+    const result = await pumpUntilSettled(t, fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate));
+    assert.deepEqual(result, { participants: [], lookupFailed: true });
+    assert.equal(fetchMock.mock.callCount(), 4);
+  });
+
+  it("marks the lookup incomplete while retaining known participants for filtering", async (t) => {
+    t.mock.method(global, "fetch", async () => jsonResponse(200, {
+      value: [
+        ended,
+        event("callStarted", "05:00:00", { callId: "different-call" }),
+        event("callRecording", "05:30:00", { callId: "call-1", initiator: { user: { id: "only-recording-user" } } }),
+      ],
+    }));
+
+    const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
+    assert.equal(result.lookupFailed, true);
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["only-recording-user"]);
+  });
+});
 
 describe("transcript fetch retry and recovery (#153)", () => {
   const originalFetch = global.fetch;
