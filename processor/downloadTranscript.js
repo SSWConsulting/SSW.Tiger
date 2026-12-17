@@ -579,7 +579,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
   let callEndTime;
   let invalidGroupId = false;
   const messages = [];
-  // 找不到通话边界时限制请求次数，避免重跑旧会议时遍历整个频道。
+  // Limit paging so reprocessing an older call cannot scan the entire channel.
   for (let pageCount = 0; url && pageCount < CHAT_LOOKUP_PAGE_LIMIT; pageCount++) {
     const result = await fetchChatMessagePage(token, url);
     if (!result.page) {
@@ -603,7 +603,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
     }
 
     url = page["@odata.nextLink"];
-    // 后续消息的修改时间早于通话开始时，其创建时间也早于通话开始。
+    // Once modification times predate the call, creation times on later pages do too.
     const oldestModified = Date.parse(events.at(-1)?.lastModifiedDateTime);
     if (
       callStartTime > earliestTime && callEndTime >= callStartTime &&
@@ -625,16 +625,20 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
 
   const hourMs = 60 * 60 * 1000;
   let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
-  let messages = result.messages;
   if (result.invalidGroupId) {
     log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
-    result = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
-    messages = messages.concat(result.messages);
+    const narrowerResult = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
+    result = {
+      ...narrowerResult,
+      messages: result.messages.concat(narrowerResult.messages),
+      callStartTime: narrowerResult.callStartTime ?? result.callStartTime,
+      callEndTime: narrowerResult.callEndTime ?? result.callEndTime,
+    };
   }
   if (result.lookupFailed) {
     log("warn", "Could not read the complete call time range", { chatId, callId });
   }
-  const { callStartTime, callEndTime } = result;
+  const { messages, callStartTime, callEndTime } = result;
 
   // Collect unique participants from multiple event types
   const participantMap = new Map(); // Use Map to dedupe by ID
@@ -660,13 +664,11 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
     }
   }
 
-  // 用实际通话边界识别没有 callId 的入会和离会事件。
   for (const msg of messages) {
     const eventType = msg.eventDetail?.["@odata.type"];
     const eventCallId = msg.eventDetail?.callId;
-    const eventTime = new Date(msg.createdDateTime);
 
-    // 1. callRecordingEventMessageDetail - person who started/stopped recording (has callId)
+    // Person who started or stopped recording (has callId).
     if (
       eventType === "#microsoft.graph.callRecordingEventMessageDetail" &&
       eventCallId === callId
@@ -682,7 +684,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // 2. callStartedEventMessageDetail - meeting initiator (has callId)
+    // Meeting initiator (has callId).
     if (
       eventType === "#microsoft.graph.callStartedEventMessageDetail" &&
       eventCallId === callId
@@ -698,9 +700,13 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // 3. membersJoinedEventMessageDetail - people who joined (no callId, use time range)
-    if (eventType === "#microsoft.graph.membersJoinedEventMessageDetail") {
-      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
+    // Join and leave events have no callId. With no end event, keep evidence from the call start onward.
+    if (
+      eventType === "#microsoft.graph.membersJoinedEventMessageDetail" ||
+      eventType === "#microsoft.graph.membersLeftEventMessageDetail"
+    ) {
+      const eventTime = Date.parse(msg.createdDateTime);
+      const isInTimeRange = eventTime >= callStartTime && (callEndTime === undefined || eventTime <= callEndTime);
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
@@ -717,26 +723,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // 4. membersLeftEventMessageDetail - people who left (no callId, use time range)
-    if (eventType === "#microsoft.graph.membersLeftEventMessageDetail") {
-      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
-
-      if (isInTimeRange) {
-        const members = msg.eventDetail?.members || [];
-        for (const member of members) {
-          if (member.id) {
-            addOrUpdateParticipant(participantMap, member.id, {
-              userId: member.id,
-              displayName: member.displayName || "",
-              tenantId: member.tenantId || "",
-              userIdentityType: member.userIdentityType || "",
-            });
-          }
-        }
-      }
-    }
-
-    // 5. callEndedEventMessageDetail - has callParticipants with full displayName (has callId)
+    // Call participants listed on the end event (has callId).
     if (
       eventType === "#microsoft.graph.callEndedEventMessageDetail" &&
       eventCallId === callId
@@ -758,7 +745,7 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
 
   const participants = Array.from(participantMap.values());
 
-  // 读取不完整时保留已确认的参会者供外部人员检查，卡片仍只发给组织者。
+  // Keep participant evidence for the external-attendee filter when the lookup is incomplete.
   if (result.lookupFailed) return { participants, lookupFailed: true };
 
   log("info", `Found ${participants.length} participants for call session`, {
@@ -1312,7 +1299,7 @@ async function main() {
     // Save transcript to file (only reached if meeting passes all filters)
     const transcriptPath = await saveTranscript(content, filename);
 
-    // 查人失败时只给组织者发卡片，参会者筛选仍使用实际查询结果。
+    // On lookup failure, send cards to the organizer and use the evidence above for filtering.
     if (participantLookupFailed) {
       log("warn", "Participant lookup failed; notifying only the meeting organizer", {
         meetingId: CONFIG.meetingId,

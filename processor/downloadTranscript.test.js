@@ -5,6 +5,7 @@ const {
   fetchTranscriptMetadata,
   fetchActualParticipantsFromChat,
   downloadTranscriptContent,
+  hasExternalParticipants,
   resolveMeetingSubject,
   parseSubject,
   CONFIG,
@@ -68,6 +69,9 @@ describe("Graph participant lookup (#173)", () => {
   });
   const ended = event("callEnded", "06:00:00", { callId: "call-1" });
   const older = event("membersLeft", "04:55:00", { members: [{ id: "unrelated-older" }] });
+  const guestJoined = event("membersJoined", "05:30:00", {
+    members: [{ id: "guest", userIdentityType: "anonymousGuest" }],
+  });
 
   it("follows Graph pagination until it has covered the target call", async (t) => {
     const fetchMock = t.mock.method(global, "fetch", async (url) => {
@@ -80,6 +84,7 @@ describe("Graph participant lookup (#173)", () => {
       return jsonResponse(200, {
         value: [
           event("callStarted", "07:00:00", { callId: "later" }),
+          event("membersJoined", "06:10:00", { members: [{ id: "unrelated-later" }] }),
           ended,
           event("membersJoined", "05:30:00", { members: [{ id: "attendee" }] }),
         ],
@@ -128,6 +133,7 @@ describe("Graph participant lookup (#173)", () => {
     t.mock.method(global, "fetch", async () => jsonResponse(200, {
       value: [
         ended,
+        guestJoined,
         event("callStarted", "05:00:00", { callId: "different-call" }),
         event("callRecording", "05:30:00", { callId: "call-1", initiator: { user: { id: "only-recording-user" } } }),
       ],
@@ -136,6 +142,38 @@ describe("Graph participant lookup (#173)", () => {
     const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
     assert.equal(result.lookupFailed, true);
     assert.deepEqual(result.participants.map(({ userId }) => userId), ["only-recording-user"]);
+  });
+
+  it("detects an external join after recording stops when the call end is missing", async (t) => {
+    t.mock.method(global, "fetch", async () => jsonResponse(200, {
+      value: [
+        event("membersLeft", "05:40:00", { members: [{ id: "staff" }] }),
+        guestJoined,
+        event("callRecording", "05:20:00", { callId: "call-1", callRecordingStatus: "ended" }),
+        started,
+        older,
+      ],
+    }));
+
+    const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
+    assert.equal(result.lookupFailed, true);
+    assert.equal(hasExternalParticipants(result.participants), true);
+    assert.deepEqual(result.participants.map(({ userId }) => userId).sort(), ["guest", "host", "staff"]);
+  });
+
+  it("keeps the known call start when a later page and the narrowed lookup fail", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(global, "fetch", async (url) => {
+      const filter = new URL(url).searchParams.get("$filter");
+      if (filter?.endsWith("23:10:00.000Z")) {
+        return jsonResponse(200, { value: [guestJoined, started], "@odata.nextLink": nextPage });
+      }
+      return jsonResponse(400, "Group Id must be in GUID format");
+    });
+
+    const result = await pumpUntilSettled(t, fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate));
+    assert.equal(result.lookupFailed, true);
+    assert.equal(hasExternalParticipants(result.participants), true);
   });
 });
 
