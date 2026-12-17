@@ -90,6 +90,7 @@ describe("Graph participant lookup (#173)", () => {
           event("membersJoined", "06:10:00", { members: [{ id: "unrelated-later" }] }),
           ended,
           event("membersJoined", "05:30:00", { members: [{ id: "attendee" }] }),
+          event("callRecording", "05:20:00", { callId: "call-1" }),
         ],
         "@odata.nextLink": nextPage,
       });
@@ -147,34 +148,49 @@ describe("Graph participant lookup (#173)", () => {
     assert.equal(result.lookupFailed, true);
   });
 
-  it("does not attribute later joins and leaves to a call with no end event", async (t) => {
+  it("uses the last recording event for the target call when the call end is missing", async (t) => {
     t.mock.method(global, "fetch", async () => jsonResponse(200, {
       value: [
+        event("callRecording", "05:50:00", { callId: "different-call" }),
         event("membersLeft", "05:40:00", { members: [{ id: "staff" }] }),
         guestJoined,
         event("callRecording", "05:20:00", { callId: "call-1", callRecordingStatus: "ended" }),
+        event("membersJoined", "05:15:00", { members: [{ id: "joined-before-stop" }] }),
+        event("callRecording", "05:10:00", { callId: "call-1", callRecordingStatus: "started" }),
+        event("membersLeft", "05:05:00", { members: [{ id: "left-before-stop" }] }),
         started,
         older,
       ],
     }));
 
     const result = await fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate);
-    assert.deepEqual(result.participants.map(({ userId }) => userId), ["host"]);
+    assert.deepEqual(result.participants.map(({ userId }) => userId).sort(), [
+      "host", "joined-before-stop", "left-before-stop",
+    ]);
     assert.equal(result.lookupFailed, true);
   });
 
-  it("keeps matching call participants from earlier pages when the narrowed lookup also fails", async (t) => {
+  it("keeps attendance when the start and recording are found across partial lookups", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     t.mock.method(global, "fetch", async (url) => {
       const filter = new URL(url).searchParams.get("$filter");
       if (filter?.endsWith("23:10:00.000Z")) {
-        return jsonResponse(200, { value: [guestJoined, started], "@odata.nextLink": nextPage });
+        return jsonResponse(200, {
+          value: [guestJoined, event("membersJoined", "05:15:00", { members: [{ id: "attendee" }] }), started],
+          "@odata.nextLink": nextPage,
+        });
+      }
+      if (filter?.endsWith("04:10:00.000Z")) {
+        return jsonResponse(200, {
+          value: [event("callRecording", "05:20:00", { callId: "call-1" })],
+          "@odata.nextLink": nextPage,
+        });
       }
       return jsonResponse(400, "Group Id must be in GUID format");
     });
 
     const result = await pumpUntilSettled(t, fetchActualParticipantsFromChat("token", "19:thread@thread.skype", "call-1", transcriptDate));
-    assert.deepEqual(result.participants.map(({ userId }) => userId), ["host"]);
+    assert.deepEqual(result.participants.map(({ userId }) => userId).sort(), ["attendee", "host"]);
     assert.equal(result.lookupFailed, true);
   });
 });
@@ -589,6 +605,8 @@ describe("external participants when publishing to the private Portal", () => {
           return Response.json({ value: [
             event("membersJoined", "2026-12-16T01:05:00Z", { members: [guest] }),
             event("callStarted", "2026-12-16T01:00:00Z", { callId: "later-call" }),
+            event("callRecording", "2026-12-16T00:00:00Z", { callId: "call", callRecordingStatus: "ended" }),
+            event("membersJoined", "2026-12-15T23:50:00Z", { members: [{ ...staff, id: "attendee" }] }),
             start,
           ] });
         }
@@ -650,11 +668,11 @@ describe("external participants when publishing to the private Portal", () => {
     assert.equal(readFileSync(result.transcriptPath, "utf8"), vtt);
   });
 
-  it("keeps confirmed participants for a private report with no end event", (t) => {
+  it("keeps attendees on the report and card lists when only the recording ends", (t) => {
     const result = downloadMeeting(t, { missingEnd: true });
     assert.equal(result.success, true);
-    assert.deepEqual(result.participants.map(({ userId }) => userId), ["recorder"]);
-    assert.deepEqual(result.notificationParticipants.map(({ userId }) => userId), ["staff", "recorder"]);
+    assert.deepEqual(result.participants.map(({ userId }) => userId), ["attendee", "recorder"]);
+    assert.deepEqual(result.notificationParticipants.map(({ userId }) => userId), ["staff", "attendee", "recorder"]);
   });
 
   it("falls back to notifying the organizer when attendance lookup cannot run", (t) => {

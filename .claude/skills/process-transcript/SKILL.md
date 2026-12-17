@@ -13,8 +13,8 @@ Convert a .vtt meeting transcript into a comprehensive, deployed HTML dashboard 
 1. ✅ Orchestrates **5 specialized analysis agents**
 2. ✅ Runs **consolidation** to ensure consistency
 3. ✅ Creates a **multi-tab HTML dashboard** with rich insights
-4. ✅ Generates a deployable dashboard (deploy via `deploy-dashboard` skill or `node processor/deploy-local.js`)
-5. ✅ Returns a **public URL**
+4. ✅ Generates a dashboard for deployment to the private Portal
+5. ✅ Returns a **report URL that requires Portal sign-in** after deployment
 
 ## NEVER DO
 
@@ -27,9 +27,9 @@ Convert a .vtt meeting transcript into a comprehensive, deployed HTML dashboard 
 ## Pipeline Steps
 
 ### Step 1: Setup
-- Determine project name and date
+- Determine the project name and meeting ID
 - Create folder structure
-- Copy transcript to `projects/{project}/transcripts/{date}.vtt`
+- Copy the transcript to `projects/{project}/{meeting-id}/transcript.vtt`
 
 ### Step 2: Run Analysis Agents (IN PARALLEL if possible)
 
@@ -92,7 +92,7 @@ Output: `analysis/consolidated.json`
 
 ### Step 4: Generate Multi-Tab Dashboard
 
-Create `projects/{project}/dashboards/{date}/index.html` using the **consolidated** data:
+Create `projects/{project}/{meeting-id}/dashboard/index.html` using the **consolidated** data:
 
 #### Tab 1: Overview
 - Meeting summary (factual bullets)
@@ -136,9 +136,9 @@ After generating the dashboard, offer deployment options:
 1. **Ask Claude:** "deploy the dashboard" → triggers the `deploy-dashboard` skill
 2. **Run manually:** `node processor/deploy-local.js {project} {meeting-id}`
 
-Deployment uses `DASHBOARD_BASE_URL` and `DASHBOARD_CONTAINER`. Authenticated Portal cutover requires the Portal hostname to point at App Service and `DASHBOARD_CONTAINER=reports` for both the job and Function overrides; changing DNS alone is insufficient. Follow `portal/README.md` for test validation and leave production unchanged. Report the returned URL rather than hardcoding a hostname. Legacy `$web` deployments also update the static project and root indexes; private-container deployments publish the meeting report only.
+New reports are published to the private `reports` container. Set `DASHBOARD_BASE_URL` to the Portal origin and `DASHBOARD_CONTAINER=reports` on both the Function App and Container App Job. The authenticated Portal generates project and meeting lists from the published reports. Follow `portal/README.md` for deployment validation and report the returned URL.
 
-> **Note:** When running under `processor.js` (Azure pipeline), deployment is handled automatically by `deployer.js`. Do NOT deploy from within this skill in that context.
+> In the Azure pipeline, `processor/index.js` calls `deployer.js` automatically. Let the processor handle deployment in that context.
 
 ### Step 6: Report Success
 ```
@@ -155,15 +155,15 @@ Deployment uses `DASHBOARD_BASE_URL` and `DASHBOARD_CONTAINER`. Authenticated Po
   - Identified 2 unidentified speakers
   - Quality score: 92/100
 
-✓ Dashboard generated: projects/{project}/dashboards/{date}/index.html
+✓ Dashboard generated: projects/{project}/{meeting-id}/dashboard/index.html
 ✓ Deployed to: {deployedUrl returned by the deployment script}
 ```
 
 ## File Structure
 
 ```
-projects/{project}/
-├── transcripts/{date}.vtt
+projects/{project}/{meeting-id}/
+├── transcript.vtt
 ├── analysis/
 │   ├── timeline.json          # From timeline-analyzer
 │   ├── people.json            # From people-analyzer
@@ -171,7 +171,7 @@ projects/{project}/
 │   ├── analytics.json         # From analytics-generator
 │   ├── longitudinal.json      # From longitudinal-analyzer
 │   └── consolidated.json      # From consolidator (USED FOR DASHBOARD)
-└── dashboards/{date}/
+└── dashboard/
     └── index.html             # THE DELIVERABLE
 ```
 

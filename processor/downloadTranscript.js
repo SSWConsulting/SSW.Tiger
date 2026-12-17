@@ -566,15 +566,14 @@ async function fetchChatMessagePage(token, graphUrl) {
 
 const CHAT_LOOKUP_PAGE_LIMIT = 25;
 
-async function readCallMessages(token, endpoint, callId, earliestTime) {
+async function readCallMessages(token, endpoint, callId, earliestTime, previousLookup = {}) {
   const query = new URLSearchParams({
     $top: "20",
     $orderby: "lastModifiedDateTime desc",
     $filter: `lastModifiedDateTime gt ${new Date(earliestTime).toISOString()}`,
   });
   let url = `${endpoint}?${query}`;
-  let callStartTime;
-  let callEndTime;
+  let { callStartTime, callEndTime, lastRecordingTime } = previousLookup;
   let invalidGroupId = false;
   const messages = [];
   // Limit paging so reprocessing an older call cannot scan the entire channel.
@@ -598,6 +597,9 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
       if (event.eventDetail["@odata.type"] === "#microsoft.graph.callEndedEventMessageDetail") {
         callEndTime = Math.max(callEndTime ?? timestamp, timestamp);
       }
+      if (event.eventDetail["@odata.type"] === "#microsoft.graph.callRecordingEventMessageDetail") {
+        lastRecordingTime = Math.max(lastRecordingTime ?? timestamp, timestamp);
+      }
     }
 
     url = page["@odata.nextLink"];
@@ -611,7 +613,7 @@ async function readCallMessages(token, endpoint, callId, earliestTime) {
     }
     if (url && !url.startsWith("https://graph.microsoft.com/")) break;
   }
-  return { messages, lookupFailed: true, invalidGroupId };
+  return { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed: true, invalidGroupId };
 }
 
 async function fetchActualParticipantsFromChat(token, chatId, callId, transcriptDate) {
@@ -625,10 +627,11 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
   let result = await readCallMessages(token, endpoint, callId, transcriptTime - 6 * hourMs);
   if (result.invalidGroupId) {
     log("warn", "Retrying participant lookup with a narrower time range", { chatId, callId });
-    const retry = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs);
+    const retry = await readCallMessages(token, endpoint, callId, transcriptTime - hourMs, result);
     result = { ...retry, messages: [...retry.messages, ...result.messages] };
   }
-  const { messages, callStartTime, callEndTime, lookupFailed } = result;
+  const { messages, callStartTime, callEndTime, lastRecordingTime, lookupFailed } = result;
+  const attendanceEndTime = callEndTime ?? lastRecordingTime;
   if (lookupFailed) {
     log("warn", "Could not read the complete call time range", { chatId, callId });
   }
@@ -693,13 +696,13 @@ async function fetchActualParticipantsFromChat(token, chatId, callId, transcript
       }
     }
 
-    // Join and leave events have no callId, so use the confirmed call boundaries.
+    // Join and leave events have no callId. If the call end is missing, use the last recording event for this call.
     if (
       eventType === "#microsoft.graph.membersJoinedEventMessageDetail" ||
       eventType === "#microsoft.graph.membersLeftEventMessageDetail"
     ) {
       const eventTime = Date.parse(msg.createdDateTime);
-      const isInTimeRange = eventTime >= callStartTime && eventTime <= callEndTime;
+      const isInTimeRange = eventTime >= callStartTime && eventTime <= attendanceEndTime;
 
       if (isInTimeRange) {
         const members = msg.eventDetail?.members || [];
