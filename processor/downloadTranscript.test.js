@@ -1,4 +1,8 @@
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 const { describe, it, beforeEach, afterEach } = require("node:test");
 
 const {
@@ -555,5 +559,129 @@ describe("resolveMeetingSubject (organizer disabled)", () => {
 
     assert.deepEqual(result, { subject: "", source: "none" });
     assert.deepEqual(chatCalls, []);
+  });
+});
+
+
+describe("external participants when publishing to the private Portal", () => {
+  const vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Staff>Hello</v>\n";
+
+  function mockGraph(subject, transcript, missingEnd) {
+    const staff = { id: "staff", displayName: "Staff [SSW]", userIdentityType: "aadUser" };
+    const guest = { id: "anonymous-ava", displayName: "Ava", userIdentityType: "anonymousGuest" };
+    function event(type, timestamp, detail) {
+      return {
+        createdDateTime: timestamp,
+        lastModifiedDateTime: timestamp,
+        eventDetail: { "@odata.type": `#microsoft.graph.${type}EventMessageDetail`, ...detail },
+      };
+    }
+    const start = event("callStarted", "2026-12-15T23:40:00Z", {
+      callId: "call", initiator: { user: staff },
+    });
+    globalThis.fetch = async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/token")) return Response.json({ access_token: "fake-token" });
+      if (path.endsWith("/content")) return new Response(transcript);
+      if (path.endsWith("/transcripts/transcript")) {
+        return Response.json({ callId: "call", createdDateTime: "2026-12-15T23:45:52Z" });
+      }
+      if (path.endsWith("/messages")) {
+        if (missingEnd) {
+          return Response.json({ value: [
+            event("membersJoined", "2026-12-16T01:05:00Z", { members: [guest] }),
+            event("callStarted", "2026-12-16T01:00:00Z", { callId: "later-call" }),
+            start,
+          ] });
+        }
+        return Response.json({ value: [
+          event("callEnded", "2026-12-16T00:00:00Z", {
+            callId: "call",
+            callParticipants: [staff, guest].map((user) => ({ participant: { user } })),
+          }),
+          start,
+        ] });
+      }
+      if (path.endsWith("/onlineMeetings/meeting")) {
+        return Response.json({
+          subject,
+          chatInfo: { threadId: "19:meeting_test@thread.v2" },
+          participants: {
+            organizer: { identity: { user: staff } },
+            attendees: [{ upn: "client@example.test", identity: { user: { id: "external" } } }],
+          },
+        });
+      }
+      throw new Error("Unexpected Graph request: " + path);
+    };
+  }
+
+  function downloadMeeting(t, { container, subject = "Monthly Management Sprint", missingEnd = false }) {
+    const outputDir = mkdtempSync(join(tmpdir(), "tiger-notification-intake-"));
+    t.after(() => rmSync(outputDir, { recursive: true, force: true }));
+    const args = [subject, vtt, missingEnd].map((value) => JSON.stringify(value));
+    const preload = `(${mockGraph.toString()})(${args.join(",")})`;
+    const child = spawnSync(process.execPath, [
+      "--import", "data:text/javascript," + encodeURIComponent(preload),
+      join(__dirname, "downloadTranscript.js"),
+    ], {
+      encoding: "utf8",
+      timeout: 5000,
+      env: {
+        ...process.env,
+        DASHBOARD_CONTAINER: container,
+        GRAPH_CLIENT_ID: "client",
+        GRAPH_CLIENT_SECRET: "secret",
+        GRAPH_TENANT_ID: "tenant",
+        GRAPH_USER_ID: "staff",
+        GRAPH_MEETING_ID: "meeting",
+        GRAPH_TRANSCRIPT_ID: "transcript",
+        MEETING_FILTER_PATTERN: "sprint",
+        OUTPUT_PATH: join(outputDir, "meeting.vtt"),
+        SKIP_SUBJECT_FILTER: "false",
+        USE_MOCK_TRANSCRIPT: "false",
+      },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  }
+
+  it("saves the transcript and retains the full attendance data for private reports", (t) => {
+    const result = downloadMeeting(t, { container: "reports" });
+    assert.equal(result.success, true);
+    assert.ok(result.participants.some((p) => p.userIdentityType === "anonymousGuest"));
+    assert.equal(readFileSync(result.transcriptPath, "utf8"), vtt);
+  });
+
+  it("allows a private report with no end event and only notifies the organizer", (t) => {
+    const result = downloadMeeting(t, { container: "reports", missingEnd: true });
+    assert.equal(result.success, true);
+    assert.deepEqual(result.participants, []);
+    assert.deepEqual(result.notificationParticipants, [{ userId: "staff" }]);
+  });
+
+  it("keeps the subject filter and supplies invitee IDs for verified skip notifications", (t) => {
+    const result = downloadMeeting(t, { container: "reports", subject: "Monthly Management" });
+    assert.equal(result.skipped, true);
+    assert.equal(result.skipReason, "subjectFilter");
+    assert.deepEqual(result.participants, [{ userId: "staff" }, { userId: "external" }]);
+  });
+
+  it("preserves the external participant check for legacy public reports", (t) => {
+    const result = downloadMeeting(t, { container: "$web" });
+    assert.equal(result.skipped, true);
+    assert.match(result.reason, /external participants/);
+  });
+
+  it("preserves the no-end external participant check for the default destination", (t) => {
+    const result = downloadMeeting(t, { missingEnd: true });
+    assert.equal(result.skipped, true);
+    assert.match(result.reason, /external participants/);
+  });
+
+  it("preserves the external participant check for other destinations", (t) => {
+    const result = downloadMeeting(t, { container: "custom-destination" });
+    assert.equal(result.skipped, true);
+    assert.match(result.reason, /external participants/);
   });
 });

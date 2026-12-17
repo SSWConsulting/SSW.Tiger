@@ -1,4 +1,5 @@
 const { app } = require("@azure/functions");
+const { filterSswNotificationRecipients } = require("../lib/sswNotificationRecipients");
 const {
   latestUnalertedSeries,
   isOrganizerGone,
@@ -59,15 +60,15 @@ app.timer("CheckMeetingOrganizers", {
           organizerName: organizer.displayName,
           docsUrl,
         });
-        if (payload.participants.length === 0) {
-          structuredLog(context, "warn", "Organizer gone but no participants to alert", {
-            projectName: s.projectName,
-            meetingId: s.id,
-          });
-          continue;
-        }
-
         try {
+          payload.participants = await filterSswNotificationRecipients(payload.participants, () => token);
+          if (payload.participants.length === 0) {
+            structuredLog(context, "warn", "Organizer gone but no verified SSW participants to alert", {
+              projectName: s.projectName,
+              meetingId: s.id,
+            });
+            continue;
+          }
           await postToLogicApp(logicAppUrl, payload);
           await markAlerted(container, s);
           structuredLog(context, "info", "Organizer-disabled alert sent", {

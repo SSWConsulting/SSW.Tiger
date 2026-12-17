@@ -38,26 +38,31 @@ const context = { log() {}, warn() {}, error() {} };
 const originalFetch = global.fetch;
 let logicAppPosts;
 let users;
+const staffId = "018f0000-0000-0000-0000-000000000001";
+const foreignId = "018f0000-0000-0000-0000-000000000002";
 
 function teamsMeeting(organizerUserId, onlineMeetingId) {
   return {
     organizerUserId,
     onlineMeetingId,
     subject: `${onlineMeetingId} subject`,
-    participantUserIds: [organizerUserId, "isaac"],
+    participantUserIds: [organizerUserId, staffId, foreignId, "anonymous-ava"],
   };
 }
 
 beforeEach(() => {
   process.env.COSMOS_ENDPOINT = "https://cosmos.test";
   process.env.LOGIC_APP_URL = "https://logic.test/run";
-  process.env.GRAPH_TENANT_ID = "tenant";
+  process.env.GRAPH_TENANT_ID = "ac2f7c34-b935-48e9-abdc-11e5d4fcb2b0";
   process.env.GRAPH_CLIENT_ID = "client";
   process.env.GRAPH_CLIENT_SECRET = "secret";
   meetings = [];
   patches = [];
   logicAppPosts = [];
-  users = {};
+  users = {
+    [staffId]: { id: staffId, userType: "Member", accountEnabled: true, mail: "staff@ssw.fr" },
+    [foreignId]: { id: foreignId, userType: "Member", accountEnabled: true, mail: "visitor@example.com" },
+  };
 
   global.fetch = async (url, options = {}) => {
     if (url.includes("/oauth2/v2.0/token")) {
@@ -94,7 +99,7 @@ describe("CheckMeetingOrganizers", () => {
     assert.equal(logicAppPosts.length, 1);
     assert.equal(logicAppPosts[0].notificationType, "organizer-disabled");
     assert.equal(logicAppPosts[0].organizerName, "Ulysses Maclaren [SSW]");
-    assert.deepEqual(logicAppPosts[0].participants, [{ userId: "isaac" }]);
+    assert.deepEqual(logicAppPosts[0].participants, [{ userId: staffId }]);
     assert.equal(patches.length, 1);
     assert.equal(patches[0].id, "design-2");
     assert.equal(patches[0].partitionKey, "ssw-design");

@@ -39,6 +39,8 @@
 const fs = require("fs").promises;
 const path = require("path");
 const { log } = require("../lib/logger");
+const { dashboardContainerName } = require("../lib/dashboardBlob");
+const { SSW_TENANT_ID } = require("../azure-function/src/lib/sswNotificationRecipients");
 const { sanitizeId } = require("../lib/sanitize");
 const cosmos = require("../lib/cosmosClient");
 
@@ -65,7 +67,7 @@ const CONFIG = {
   // Subject passed to TriggerProcessing, for meetings Graph returns without one
   subjectOverride: (process.env.MEETING_SUBJECT_OVERRIDE || "").trim(),
   // SSW tenant ID for filtering external meetings
-  sswTenantId: "ac2f7c34-b935-48e9-abdc-11e5d4fcb2b0",
+  sswTenantId: SSW_TENANT_ID,
 };
 
 /**
@@ -1237,29 +1239,26 @@ async function main() {
       formatted: meetingDuration,
     });
 
-    // Filter: check meeting invitees (organizer + attendees) for external users
-    // External = UPN contains "client" OR displayName doesn't include "SSW" OR different tenantId
-    // IMPORTANT: Must run BEFORE subject filter so external meetings are silently dropped
-    // (subject filter sends "skipped" notifications — external meetings must not trigger those)
-    const inviteeCheck = checkMeetingInviteesForExternal(meeting);
-    if (inviteeCheck.hasExternal) {
-      outputResult({
-        skipped: true,
-        reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
-        meetingDuration,
-      });
-      process.exit(0);
-    }
+    // Only the Portal's private reports container can accept meetings with external attendees.
+    if (dashboardContainerName() !== "reports") {
+      const inviteeCheck = checkMeetingInviteesForExternal(meeting);
+      if (inviteeCheck.hasExternal) {
+        outputResult({
+          skipped: true,
+          reason: `Meeting has external invitees: ${inviteeCheck.reason}`,
+          meetingDuration,
+        });
+        process.exit(0);
+      }
 
-    // Filter: skip meetings with external participants (non-SSW tenantId)
-    // Uses chatParticipants already fetched above
-    if (hasExternalParticipants(chatParticipants)) {
-      outputResult({
-        skipped: true,
-        reason: `Meeting has external participants (non-SSW): "${subject}"`,
-        meetingDuration,
-      });
-      process.exit(0);
+      if (hasExternalParticipants(chatParticipants)) {
+        outputResult({
+          skipped: true,
+          reason: `Meeting has external participants (non-SSW): "${subject}"`,
+          meetingDuration,
+        });
+        process.exit(0);
+      }
     }
 
     if (CONFIG.skipSubjectFilter) {
