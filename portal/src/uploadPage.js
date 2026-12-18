@@ -40,15 +40,19 @@ export function UploadPage({ user, submissionsEnabled }) {
     try {
       const response = await fetch('/api/v1/submissions', { method: 'POST', body });
       const responseBody = await response.json();
-      if (response.status === 202) setResult(responseBody);
-      else if (response.status === 401) setResult({ signIn: true });
+      if (response.status === 202) {
+        if (responseBody.status === 'accepted' && submissionsEnabled) {
+          window.location.replace(`/_portal/submissions#submission-${encodeURIComponent(responseBody.requestId)}`);
+          return;
+        }
+        setResult(responseBody);
+      } else if (response.status === 401) setResult({ signIn: true });
       else setResult({ error: responseBody.error?.message || 'The upload is temporarily unavailable.' });
     } catch {
-      const destination = submissionsEnabled ? 'My submissions' : 'All projects';
+      const destination = submissionsEnabled ? 'My uploads' : 'All projects';
       setResult({ error: `The upload could not be confirmed. Check ${destination} before trying again.` });
-    } finally {
-      setPending(false);
     }
+    setPending(false);
   }
 
   return h(PortalLayout, { user },
@@ -70,13 +74,13 @@ export function UploadPage({ user, submissionsEnabled }) {
           ? h('div', { className: 'upload-confirmation', role: 'status' },
             h('span', { className: 'upload-confirmation-icon', 'aria-hidden': true }, '✓'),
             h('h1', null, 'Transcript queued'),
-            h('p', null, submissionsEnabled ? 'Track this upload and open the report from My submissions.'
+            h('p', null, submissionsEnabled ? 'Track this upload and open the report from My uploads.'
               : 'When the report is ready, it will appear under its project in All projects.'),
             h('div', { className: 'upload-confirmation-actions' },
               h('a', { className: 'button', href: submissionsEnabled
                 ? `/_portal/submissions#submission-${encodeURIComponent(result.requestId)}` : '/' },
-              submissionsEnabled ? 'View my submissions' : 'Browse projects'),
-              h('a', { className: 'secondary-button', href: '/_portal/upload-transcript' }, 'Upload another transcript')))
+              submissionsEnabled ? 'View my uploads' : 'Browse projects'),
+              h('a', { className: 'secondary-button', href: '/_portal/upload-transcript' }, 'Generate another report')))
           : h('form', { action: '/api/v1/submissions', method: 'post', encType: 'multipart/form-data',
             noValidate: true, onSubmit: submit, 'aria-busy': pending },
             h('div', { className: 'upload-heading' },
@@ -132,5 +136,5 @@ export function UploadPage({ user, submissionsEnabled }) {
             result?.error && h('p', { className: 'upload-error', role: 'alert' }, result.error),
             result?.signIn && h('p', { role: 'alert' }, 'Your session has expired. ',
               h('a', { href: '/auth/login?returnTo=%2F_portal%2Fupload-transcript' }, 'Sign in with SSW'), ' to submit again.'),
-            h('button', { className: 'button upload-submit', type: 'submit', disabled: pending }, pending ? 'Sending…' : 'Generate AI insights')))));
+            h('button', { className: 'button upload-submit', type: 'submit', disabled: pending }, pending ? 'Sending…' : 'Generate report')))));
 }

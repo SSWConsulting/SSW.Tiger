@@ -5,7 +5,7 @@ import { UploadPage } from '../src/uploadPage.js';
 import { SubmissionsPage } from '../src/submissionsPage.js';
 
 export default function PortalPage({ kind, projects, project, user, uploadEnabled, submissionsEnabled, items }) {
-  const titles = { upload: 'Upload transcript', submissions: 'My submissions' };
+  const titles = { upload: 'Upload transcript', submissions: 'My uploads' };
   const title = kind === 'project' ? project.displayName : titles[kind] || 'All projects';
   const content = kind === 'upload' ? h(UploadPage, { user, submissionsEnabled })
     : kind === 'submissions' ? h(SubmissionsPage, { user, items, uploadEnabled })

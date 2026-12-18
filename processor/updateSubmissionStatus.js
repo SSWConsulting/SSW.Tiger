@@ -5,16 +5,31 @@ const previousStatus = {
   completed: "c.status IN ('accepted', 'processing', 'unconfirmed', 'failed')",
   failed: "c.status IN ('accepted', 'processing', 'unconfirmed')",
 };
+const processingStages = ["preparing", "generating", "publishing"];
+
+function processingTransition(stage) {
+  const stageIndex = processingStages.indexOf(stage);
+  if (stageIndex === -1) throw new Error("Invalid submission processing stage");
+  const earlierStages = processingStages.slice(0, stageIndex).map(value => `'${value}'`);
+  const canAdvance = ["NOT IS_DEFINED(c.processingStage)"];
+  if (earlierStages.length) canAdvance.push(`c.processingStage IN (${earlierStages.join(", ")})`);
+  // Duplicate executions must not move a submission back to an earlier phase.
+  return `(${previousStatus.processing} OR (c.status = 'processing' AND (${canAdvance.join(" OR ")})))`;
+}
 
 async function updateSubmissionStatus({
-  requestId, projectName, status, dashboardUrl, passwordProtected, failureReason,
+  requestId, projectName, status, processingStage, dashboardUrl, passwordProtected, failureReason,
 }, container) {
-  const transition = previousStatus[status];
   if (!Object.hasOwn(previousStatus, status)) throw new Error("Invalid submission status");
+  const transition = status === "processing" && processingStage
+    ? processingTransition(processingStage) : previousStatus[status];
   const operations = [
     { op: "set", path: "/status", value: status },
     { op: "set", path: "/updatedAt", value: new Date().toISOString() },
   ];
+  if (status === "processing" && processingStage) {
+    operations.push({ op: "set", path: "/processingStage", value: processingStage });
+  }
   if (status === "completed") {
     const url = new URL(dashboardUrl);
     if (url.protocol !== "https:" || !url.pathname.startsWith(`/${projectName}/`)) {
@@ -37,13 +52,25 @@ async function updateSubmissionStatus({
   }
 }
 
+async function recordUploadProcessingStage(stage) {
+  const { TRANSCRIPT_SOURCE_TYPE: sourceType, UPLOAD_REQUEST_ID: requestId, UPLOAD_PROJECT_SLUG: projectName } = process.env;
+  if (sourceType !== "uploadedTranscript" || !requestId) return;
+  try {
+    const { getSubmissionsContainer } = require("../lib/cosmosClient");
+    await updateSubmissionStatus({ requestId, projectName, status: "processing", processingStage: stage }, getSubmissionsContainer());
+  } catch (error) {
+    log("error", "Submission processing stage update failed", { stage, code: error.code });
+  }
+}
+
 async function main() {
   const [status, detail, passwordProtected] = process.argv.slice(2);
   const { UPLOAD_REQUEST_ID: requestId, UPLOAD_PROJECT_SLUG: projectName } = process.env;
   if (!requestId) return;
   const { getSubmissionsContainer } = require("../lib/cosmosClient");
   await updateSubmissionStatus({
-    requestId, projectName, status, dashboardUrl: detail, passwordProtected: passwordProtected === "true", failureReason: detail,
+    requestId, projectName, status, processingStage: status === "processing" ? detail : undefined,
+    dashboardUrl: detail, passwordProtected: passwordProtected === "true", failureReason: detail,
   }, getSubmissionsContainer());
 }
 
@@ -54,4 +81,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateSubmissionStatus };
+module.exports = { updateSubmissionStatus, recordUploadProcessingStage };

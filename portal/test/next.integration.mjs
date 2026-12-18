@@ -43,6 +43,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
     async create(record) { records.push(record); },
     query({ query, parameters }) {
       assert.match(query, /c\.ownerId = @ownerId/);
+      assert.match(query, /c\.processingStage/);
       return { async fetchAll() {
         return { resources: records.filter(row => row.ownerId === parameters[0].value).map(({ ownerId, ...row }) => row) };
       } };
@@ -107,13 +108,16 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal((await request(asset)).status, 200);
   assert.equal((await request(asset, { headers: { Host: 'evil.test' } })).status, 421);
   assert.equal(await (await request('/demo/2026-10-28-100000/', { headers })).text(), reportBody);
-  assert.match(rootHtml, /href="\/_portal\/upload-transcript"[^>]*>Upload transcript/);
-  assert.match(rootHtml, /href="\/_portal\/submissions"[^>]*>My submissions/);
+  assert.match(rootHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
+  assert.match(rootHtml, /href="\/_portal\/submissions"[^>]*>My uploads/);
   assert.equal((await request('/_portal/submissions')).status, 302);
   assert.equal((await request('/api/v1/submissions')).status, 401);
   const uploadPage = await request('/_portal/upload-transcript', { headers });
   assert.equal(uploadPage.status, 200);
-  assert.match(await uploadPage.text(), /accept="\.vtt"/);
+  const uploadHtml = await uploadPage.text();
+  assert.match(uploadHtml, /accept="\.vtt"/);
+  assert.match(uploadHtml, /<h1>Upload transcript<\/h1>/);
+  assert.match(uploadHtml, /type="submit"[^>]*>Generate report</);
   assert.equal((await request('/_portal/upload-transcript')).status, 302);
 
   const contentType = 'multipart/form-data; boundary=test-boundary';
@@ -144,10 +148,26 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   const history = await request('/_portal/submissions', { headers });
   assert.equal(history.status, 200);
   const historyHtml = await history.text();
-  assert.match(historyHtml, /My submissions/);
+  assert.match(historyHtml, /<h1>My uploads<\/h1>/);
+  assert.match(historyHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
   assert.match(historyHtml, /submission-upload-1.*Queued/);
   assert.doesNotMatch(historyHtml, /Private submission/);
   assert.equal(passwordReads.length, 0);
+  records[1].status = 'processing';
+  const processing = await request('/_portal/submissions', { headers });
+  assert.match(await processing.text(), /data-status="processing">Processing</);
+  for (const [stage, label] of [['preparing', 'Preparing transcript'], ['generating', 'Analysing and generating report'], ['publishing', 'Publishing report']]) {
+    records[1].processingStage = stage;
+    const stagePage = await request('/_portal/submissions', { headers });
+    assert.match(await stagePage.text(), new RegExp(`data-status="processing">${label}<`));
+    const stageRefresh = await request('/_portal/submissions', { headers: { ...headers, Accept: 'application/json' } });
+    assert.equal((await stageRefresh.json()).submissions[0].processingStage, stage);
+  }
+  const recentUpdate = records[1].updatedAt;
+  records[1].updatedAt = new Date(Date.now() - 91 * 60 * 1000).toISOString();
+  const stale = await request('/_portal/submissions', { headers });
+  assert.match(await stale.text(), /data-status="unconfirmed">Status unavailable</);
+  records[1].updatedAt = recentUpdate;
   records[1].status = 'completed';
   records[1].passwordProtected = true;
   records[1].dashboardPath = `/demo-project/${meetingId}/`;
@@ -169,7 +189,9 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal((await refreshed.json()).submissions[0].dashboardPassword, currentPassword);
   const readyPage = await request('/_portal/submissions', { headers });
   assert.match(readyPage.headers.get('cache-control'), /private.*no-store/);
-  assert.match(await readyPage.text(), /Password: <code>UPLOAD-PASS-1111<\/code>/);
+  const readyHtml = await readyPage.text();
+  assert.match(readyHtml, /data-status="completed">Completed</);
+  assert.match(readyHtml, /Password: <code>UPLOAD-PASS-1111<\/code>/);
 
   currentPassword = 'UPLOAD-PASS-2222';
   const rotated = await (await request('/_portal/submissions', { headers })).text();

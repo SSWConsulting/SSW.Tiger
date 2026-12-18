@@ -133,8 +133,8 @@ h2 { font-size: 20px; }
 .upload-confirmation h1 { font-size: 26px; }
 .upload-confirmation h1 + p { max-width: 38ch; margin: 8px auto 0; }
 .upload-confirmation-actions { display: grid; gap: 10px; max-width: 320px; margin: 24px auto 0; }
-.secondary-button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; font-weight: 600; text-decoration: none; }
-.secondary-button:hover { background: #f4f4f6; }
+.secondary-button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 9px 15px; border: 1px solid var(--accent); border-radius: 6px; color: var(--accent); font-size: 14px; font-weight: 600; line-height: 1.5; text-decoration: none; transition: background .15s, color .15s, border-color .15s; }
+.secondary-button:hover { background: #fbeeee; border-color: var(--accent-hover); color: var(--accent-hover); }
 .portal-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .submissions-list { display: grid; gap: 12px; list-style: none; padding: 0; }
 .submission-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 16px 20px; }

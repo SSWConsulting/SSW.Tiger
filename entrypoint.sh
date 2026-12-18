@@ -343,7 +343,7 @@ if [ "$TRANSCRIPT_SOURCE_TYPE" = "uploadedTranscript" ] || {
     [ -n "$GRAPH_MEETING_ID" ] && [ -n "$GRAPH_TRANSCRIPT_ID" ] && [ -n "$GRAPH_USER_ID" ];
 }; then
     # Azure mode: full pipeline
-    update_upload_status processing
+    update_upload_status processing preparing
     setup_claude_auth
     run_pipeline
 else

@@ -34,7 +34,7 @@ export class SubmissionStore {
 
   async listByUser(ownerId, { readPassword, onPasswordError } = {}) {
     const { resources } = await this.container.items.query({
-      query: 'SELECT c.requestId, c.projectName, c.displayName, c.status, c.dashboardPath, c.submittedAt, c.updatedAt, c.failureReason, c.passwordProtected ' +
+      query: 'SELECT c.requestId, c.projectName, c.displayName, c.status, c.processingStage, c.dashboardPath, c.submittedAt, c.updatedAt, c.failureReason, c.passwordProtected ' +
         "FROM c WHERE c.type = 'submission' AND c.ownerId = @ownerId ORDER BY c.submittedAt DESC",
       parameters: [{ name: '@ownerId', value: ownerId }],
     }).fetchAll();

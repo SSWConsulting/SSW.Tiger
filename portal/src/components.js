@@ -61,8 +61,8 @@ export function ProjectsPage({ projects, user, uploadEnabled, submissionsEnabled
       h('div', { className: 'title-row' }, h('h1', null, 'All projects'), projects.length > 0 && h('span', { className: 'count' }, projects.length)),
       projects.length > 0 && h('p', null, 'The latest meeting reports from each project.')),
     h('div', { className: 'portal-actions' },
-      submissionsEnabled && h('a', { className: 'secondary-button', href: '/_portal/submissions' }, 'My submissions'),
-      uploadEnabled && h('a', { className: 'button', href: '/_portal/upload-transcript' }, 'Upload transcript'))),
+      submissionsEnabled && h('a', { className: 'secondary-button', href: '/_portal/submissions' }, 'My uploads'),
+      uploadEnabled && h('a', { className: 'button', href: '/_portal/upload-transcript' }, 'Generate report'))),
     projects.length > 0
       ? h('section', { 'aria-label': 'Projects', className: 'project-grid' }, ...projects.map((project, index) => h(ProjectCard, { key: project.project, project, index })))
       : h('section', { 'aria-label': 'Projects', className: 'empty' }, h('span', { className: 'empty-icon' }, h(Icon)),

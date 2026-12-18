@@ -211,7 +211,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         } catch (error) {
           if (error instanceof UploadError) return json(res, error.status, { error: { message: error.message } });
           logger.error('Portal transcript submission failed', errorDetails(error));
-          const destination = submissions ? 'My submissions' : 'All projects';
+          const destination = submissions ? 'My uploads' : 'All projects';
           return json(res, 503, { error: { message: `The upload could not be confirmed. Check ${destination} before trying again.` } });
         }
       }

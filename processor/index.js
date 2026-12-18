@@ -24,6 +24,7 @@ const { validateAndRepairDashboard } = require("./dashboardValidator");
 const { publishTranscript } = require("./transcriptHubPublisher");
 const { writeMeetingHistory } = require("./meetingHistory");
 const { applyDashboardTitle } = require("../lib/dashboardTitle");
+const { recordUploadProcessingStage } = require("./updateSubmissionStatus");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const OUTPUT_DIR = process.env.OUTPUT_DIR || path.join(ROOT_DIR, "output");
@@ -114,6 +115,7 @@ async function processTranscript(transcriptPath, projectSlug) {
   const history = await writeMeetingHistory({ projectName: projectSlug, meetingId, meetingPath });
 
   // Invoke Claude Code CLI (uses display name for human-readable prompt)
+  await recordUploadProcessingStage("generating");
   await invokeClaudeWithRetry({
     projectName: displayName,
     projectSlug,
@@ -156,6 +158,7 @@ async function processTranscript(transcriptPath, projectSlug) {
   }
 
   // Deploy to Azure Blob Storage
+  await recordUploadProcessingStage("publishing");
   const {
     deployedUrl,
     dashboardPath: storagePath,
