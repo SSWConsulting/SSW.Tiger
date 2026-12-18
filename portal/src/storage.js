@@ -15,12 +15,15 @@ export function createStorage(config) {
     : new DefaultAzureCredential();
   const service = new BlobServiceClient(`https://${config.account}.blob.core.windows.net`, credential);
   const database = new CosmosClient({ endpoint: config.cosmosEndpoint, aadCredentials: credential }).database(config.cosmosDatabase);
-  const submissions = new SubmissionStore(database.container('submissions'));
   const meetingSecurity = database.container(config.meetingSecurityContainer);
   const readSubmissionPassword = config.keyVaultUrl && createSubmissionPasswordReader(
     meetingSecurity, new SecretClient(config.keyVaultUrl, credential),
   );
   const reports = service.getContainerClient(config.container);
+  const transcripts = config.transcriptStorageAccount && new BlobServiceClient(
+    `https://${config.transcriptStorageAccount}.blob.core.windows.net`, credential,
+  ).getContainerClient('transcript-submissions');
+  const submissions = new SubmissionStore(database.container('submissions'), undefined, { reports, transcripts, meetingSecurity });
   return {
     meetings: database.container(config.meetingContainer),
     meetingSecurity,
@@ -30,7 +33,7 @@ export function createStorage(config) {
     submissions,
     readSubmissionPassword,
     transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential, {
-      submissions, findProject: async slug => (await listProjects(reports, slug))[0],
+      container: transcripts, submissions, findProject: async slug => (await listProjects(reports, slug))[0],
     }),
   };
 }

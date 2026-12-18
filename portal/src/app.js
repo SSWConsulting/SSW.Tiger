@@ -199,7 +199,9 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       session.user = user;
       if (url.pathname === '/api/v1/submissions') {
         if (req.method === 'GET' && submissions) {
-          return json(res, 200, { submissions: await submissions.listByUser(user.id) });
+          return json(res, 200, { submissions: await submissions.listByUser(user.id, {
+            onRecoveryError: () => logger.warn?.('Could not recover a published submission'),
+          }) });
         }
         if (!transcriptUploads) return json(res, 404, { error: 'not_found' });
         if (req.method !== 'POST') {
@@ -232,6 +234,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         const items = await submissions.listByUser(user.id, {
           readPassword: req.method === 'GET' ? readSubmissionPassword : undefined,
           onPasswordError: () => logger.warn?.('Could not read a submission report password'),
+          onRecoveryError: () => logger.warn?.('Could not recover a published submission'),
         });
         if (submissionsPageRefresh && req.method === 'GET') return json(res, 200, { submissions: items });
         const uploadEnabled = Boolean(transcriptUploads);

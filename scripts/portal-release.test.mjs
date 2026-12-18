@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { releaseConfig, infrastructureParameters, validateRuntime, packageSource, deploySource } from './portal-release.mjs';
+import { releaseConfig, infrastructureParameters, validateRuntime, verifyUploadPreflight, packageSource, deploySource } from './portal-release.mjs';
 import { checkPortal } from './portal-smoke.mjs';
 
 const env = {
@@ -46,17 +46,62 @@ test('preflight refuses wrong storage, shared plan, runtime or build configurati
     COSMOS_DATABASE: 'tiger', COSMOS_ENDPOINT: 'https://cosmos-tiger-test.documents.azure.com:443/',
     KEY_VAULT_URL: 'https://kv-tiger-test.vault.azure.net',
     PORTAL_USER_CONTAINER: 'users', PORTAL_SESSION_CONTAINER: 'portal-sessions', PORTAL_LEGACY_HOSTS: config.legacyHosts,
-    AZURE_CLIENT_ID: 'runtime-identity', SCM_DO_BUILD_DURING_DEPLOYMENT: 'true' };
+    TRANSCRIPT_STORAGE_ACCOUNT: 'satigertest', AZURE_CLIENT_ID: 'runtime-identity', SCM_DO_BUILD_DURING_DEPLOYMENT: 'true' };
   const settings = values => Object.entries(values).map(([name, value]) => ({ name, value }));
   validateRuntime(config, app, runtime, settings(values));
   for (const changes of [{ DASHBOARD_STORAGE_ACCOUNT: 'satigerstagingweb' }, { DASHBOARD_CONTAINER: '$web' },
     { KEY_VAULT_URL: '' }, { KEY_VAULT_URL: 'https://kv-tiger-staging.vault.azure.net' },
     { KEY_VAULT_URL: 'https://kv-tiger-test.vault.azure.net/invalid-path' },
-    { SCM_DO_BUILD_DURING_DEPLOYMENT: 'false' }, { WEBSITE_RUN_FROM_PACKAGE: '1' }, { AZURE_CLIENT_ID: 'deployer' }]) {
+    { SCM_DO_BUILD_DURING_DEPLOYMENT: 'false' }, { WEBSITE_RUN_FROM_PACKAGE: '1' }, { AZURE_CLIENT_ID: 'deployer' },
+    { TRANSCRIPT_STORAGE_ACCOUNT: '' }, { TRANSCRIPT_STORAGE_ACCOUNT: 'satigertestweb' }]) {
     assert.throws(() => validateRuntime(config, app, runtime, settings({ ...values, ...changes })));
   }
   assert.throws(() => validateRuntime(config, { ...app, serverFarmId: 'other-plan' }, runtime, settings(values)));
   assert.throws(() => validateRuntime(config, app, { ...runtime, linuxFxVersion: 'NODE|20-lts' }, settings(values)));
+});
+
+test('upload preflight checks queue routing, private storage and inherited runtime access', async () => {
+  const config = releaseConfig(env);
+  const identityId = '/subscriptions/subscription/resourceGroups/tiger-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-tiger-test';
+  const identity = { clientId: 'runtime-identity', principalId: 'runtime-principal' };
+  const app = { identity: { userAssignedIdentities: { [identityId]: identity } } };
+  const settings = values => Object.entries(values).map(([name, value]) => ({ name, value }));
+  const portal = settings({ TRANSCRIPT_STORAGE_ACCOUNT: 'satigertest', AZURE_CLIENT_ID: identity.clientId });
+  const fn = { TRANSCRIPT_STORAGE_ACCOUNT: 'satigertest', AZURE_CLIENT_ID: identity.clientId,
+    DASHBOARD_STORAGE_ACCOUNT: config.storage, DASHBOARD_CONTAINER: 'reports', COSMOS_ENDPOINT: 'https://cosmos-tiger-test.documents.azure.com/',
+    AzureWebJobsStorage: 'DefaultEndpointsProtocol=https;AccountName=satigertest;AccountKey=fixture' };
+  const job = { identity: { [identityId]: {} } };
+  const check = ({ changes = {}, missingRole = '', publicAccess = 'None', jobOverride = job } = {}) => verifyUploadPreflight(
+    config, app, portal, settings({ ...fn, ...changes }), jobOverride, { resourceGroup: 'tiger-rg', async run(_, args) {
+      let result;
+      const role = roleDefinitionId => ({ principalId: identity.principalId, roleDefinitionId });
+      if (args[0] === 'resource') result = { properties: { publicAccess } };
+      else if (args[0] === 'role') {
+        assert.ok(args.includes('--include-inherited'));
+        assert.ok(args.includes(identity.principalId));
+        const queue = args.some(arg => arg.endsWith('/queues/transcript-notifications'));
+        result = (queue ? missingRole === 'queue' : missingRole === 'blob') ? [] : [role(queue
+          ? 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' : 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')];
+      } else {
+        assert.equal(args[0], 'cosmosdb');
+        result = missingRole === 'cosmos' ? [] : [{ ...role('00000000-0000-0000-0000-000000000002'), scope: '/dbs/tiger' }];
+      }
+      return { stdout: JSON.stringify(result) };
+    } });
+  await check();
+  await check({ changes: { AzureWebJobsStorage: undefined, AzureWebJobsStorage__accountName: 'satigertest' } });
+  await assert.rejects(check({ changes: { TRANSCRIPT_STORAGE_ACCOUNT: 'satigerstaging' } }), /TRANSCRIPT_STORAGE_ACCOUNT/);
+  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigerstaging' } }), /queue storage/);
+  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;QueueEndpoint=https://satigerstaging.queue.core.windows.net' } }), /queue storage/);
+  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;EndpointSuffix=other.example' } }), /endpoint mismatch/);
+  await assert.rejects(check({ missingRole: 'queue' }), /Queue Data Message Sender/);
+  await assert.rejects(check({ missingRole: 'blob' }), /Blob Data Contributor/);
+  await assert.rejects(check({ missingRole: 'cosmos' }), /Cosmos DB Data Contributor/);
+  await assert.rejects(check({ publicAccess: 'Blob' }), /must be private/);
+  await assert.rejects(check({ jobOverride: { identity: {} } }), /managed identity/);
+  await verifyUploadPreflight(config, app, settings({ TRANSCRIPT_STORAGE_ACCOUNT: '' }), [], {}, {
+    run() { assert.fail('Disabled upload must not check upload resources'); },
+  });
 });
 
 test('release package includes revision and runtime files without local secrets, tests or dependencies', async t => {

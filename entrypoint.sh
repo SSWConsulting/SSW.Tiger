@@ -314,7 +314,6 @@ run_pipeline() {
     fi
 
     log "info" "Deployed: $DEPLOYED_URL"
-    update_upload_status completed "$DEPLOYED_URL" "$PASSWORD_PROTECTED"
 
     # Step 4: Send "completed" notification (if configured)
     if [ "$TRANSCRIPT_SOURCE_TYPE" != "uploadedTranscript" ] && [ -n "$LOGIC_APP_URL" ]; then

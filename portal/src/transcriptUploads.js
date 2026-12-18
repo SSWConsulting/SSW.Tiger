@@ -112,7 +112,7 @@ export function createTranscriptUploads(account, credential, {
       });
 
       try {
-        await submissions?.create({ requestId, ownerId: user.id, project, submittedAt: message.submittedAt });
+        await submissions?.create({ requestId, ownerId: user.id, project, meetingId: fileName.slice(0, -4), submittedAt: message.submittedAt });
       } catch (error) {
         await blob.deleteIfExists().catch(() => {});
         throw error;

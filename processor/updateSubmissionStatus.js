@@ -48,7 +48,7 @@ async function updateSubmissionStatus({
       operations,
     });
   } catch (error) {
-    if (![404, 412].includes(error.code)) throw error;
+    if (error.code !== 412 && (status === "completed" || error.code !== 404)) throw error;
   }
 }
 
@@ -60,6 +60,25 @@ async function recordUploadProcessingStage(stage) {
     await updateSubmissionStatus({ requestId, projectName, status: "processing", processingStage: stage }, getSubmissionsContainer());
   } catch (error) {
     log("error", "Submission processing stage update failed", { stage, code: error.code });
+  }
+}
+
+async function recordUploadCompletion(dashboardUrl, passwordProtected) {
+  const { TRANSCRIPT_SOURCE_TYPE: sourceType, UPLOAD_REQUEST_ID: requestId, UPLOAD_PROJECT_SLUG: projectName } = process.env;
+  if (sourceType !== "uploadedTranscript" || !requestId) return;
+  const { getSubmissionsContainer } = require("../lib/cosmosClient");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await updateSubmissionStatus({ requestId, projectName, status: "completed", dashboardUrl, passwordProtected }, getSubmissionsContainer());
+      return;
+    } catch (error) {
+      if (attempt === 2) {
+        // The report has been published. The Portal can recover its status from the report Blob.
+        log("error", "Submission completion update failed", { requestId, code: error.code });
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+    }
   }
 }
 
@@ -81,4 +100,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateSubmissionStatus, recordUploadProcessingStage };
+module.exports = { updateSubmissionStatus, recordUploadProcessingStage, recordUploadCompletion };

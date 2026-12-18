@@ -24,7 +24,7 @@ const { validateAndRepairDashboard } = require("./dashboardValidator");
 const { publishTranscript } = require("./transcriptHubPublisher");
 const { writeMeetingHistory } = require("./meetingHistory");
 const { applyDashboardTitle } = require("../lib/dashboardTitle");
-const { recordUploadProcessingStage } = require("./updateSubmissionStatus");
+const { recordUploadProcessingStage, recordUploadCompletion } = require("./updateSubmissionStatus");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const OUTPUT_DIR = process.env.OUTPUT_DIR || path.join(ROOT_DIR, "output");
@@ -171,6 +171,7 @@ async function processTranscript(transcriptPath, projectSlug) {
     displayName,
     requireProtection: history.includesProtectedMeetings === true,
   });
+  await recordUploadCompletion(deployedUrl, passwordProtected);
 
   // Persist to Cosmos DB (non-fatal)
   if (process.env.COSMOS_ENDPOINT) {

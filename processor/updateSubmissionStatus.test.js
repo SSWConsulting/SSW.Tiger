@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { updateSubmissionStatus } = require("./updateSubmissionStatus");
+const { updateSubmissionStatus, recordUploadCompletion } = require("./updateSubmissionStatus");
 
 test("a published upload records the report path and later failures cannot replace Completed", async () => {
   const updates = [];
@@ -44,4 +44,27 @@ test("processing stages advance in order and exclude completed or failed submiss
   assert.match(updates[2].condition, /c\.processingStage IN \('preparing', 'generating'\)/);
   await assert.rejects(updateSubmissionStatus({ ...record, processingStage: "unknown" }, container), /Invalid submission processing stage/);
   assert.equal(updates.length, 3);
+});
+
+test("the published upload completion write is retried without regenerating the report", async t => {
+  const variables = { TRANSCRIPT_SOURCE_TYPE: "uploadedTranscript", UPLOAD_REQUEST_ID: "request-1", UPLOAD_PROJECT_SLUG: "demo" };
+  const previous = Object.fromEntries(Object.keys(variables).map(key => [key, process.env[key]]));
+  Object.assign(process.env, variables);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const cosmos = require("../lib/cosmosClient");
+  let attempts = 0;
+  t.mock.method(cosmos, "getSubmissionsContainer", () => ({ item() {
+    return { async patch({ operations }) {
+      attempts++;
+      if (attempts === 1) throw Object.assign(new Error("temporary"), { code: 503 });
+      assert.equal(operations.find(operation => operation.path === "/status").value, "completed");
+    } };
+  } }));
+  await recordUploadCompletion("https://portal.test/demo/2026-12-16-110000-1234abcd/", true);
+  assert.equal(attempts, 2);
 });
