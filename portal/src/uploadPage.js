@@ -43,7 +43,7 @@ export function UploadPage({ user, submissionsEnabled, today = sydneyParts().dat
       const responseBody = await response.json();
       if (response.status === 202) {
         if (responseBody.status === 'accepted' && submissionsEnabled) {
-          window.location.replace(`/_portal/submissions#submission-${encodeURIComponent(responseBody.requestId)}`);
+          window.location.replace(`/submissions#submission-${encodeURIComponent(responseBody.requestId)}`);
           return;
         }
         setResult(responseBody);
@@ -79,9 +79,9 @@ export function UploadPage({ user, submissionsEnabled, today = sydneyParts().dat
               : 'When the report is ready, it will appear under its project in All projects.'),
             h('div', { className: 'upload-confirmation-actions' },
               h(PortalButton, { asChild: true }, h('a', { href: submissionsEnabled
-                ? `/_portal/submissions#submission-${encodeURIComponent(result.requestId)}` : '/' },
+                ? `/submissions#submission-${encodeURIComponent(result.requestId)}` : '/' },
               submissionsEnabled ? 'View my uploads' : 'Browse projects')),
-              h(PortalButton, { variant: 'outline', asChild: true }, h('a', { href: '/_portal/upload-transcript' }, 'Generate another report'))))
+              h(PortalButton, { variant: 'outline', asChild: true }, h('a', { href: '/upload-transcript' }, 'Generate another report'))))
           : h('form', { action: '/api/v1/submissions', method: 'post', encType: 'multipart/form-data',
             noValidate: true, onSubmit: submit, 'aria-busy': pending },
             h('div', { className: 'upload-heading' },
@@ -135,6 +135,6 @@ export function UploadPage({ user, submissionsEnabled, today = sydneyParts().dat
               errors.file && h('p', { id: 'transcript-error', className: 'upload-error', role: 'alert' }, errors.file)),
             result?.error && h('p', { className: 'upload-error', role: 'alert' }, result.error),
             result?.signIn && h('p', { role: 'alert' }, 'Your session has expired. ',
-              h('a', { href: '/auth/login?returnTo=%2F_portal%2Fupload-transcript' }, 'Sign in with SSW'), ' to submit again.'),
+              h('a', { href: '/auth/login?returnTo=%2Fupload-transcript' }, 'Sign in with SSW'), ' to submit again.'),
             h(PortalButton, { className: 'w-full', size: 'lg', type: 'submit', disabled: pending }, pending ? 'Sending…' : 'Generate report')))));
 }

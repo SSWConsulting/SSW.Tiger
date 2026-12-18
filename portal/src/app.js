@@ -86,7 +86,11 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (host !== config.host) return html(res, 421, messagePage('Unknown host', 'Use the configured TIGER Portal address.'));
       const url = new URL(req.url, config.origin);
-      const submissionsPageRefresh = url.pathname === '/_portal/submissions' && req.headers.accept === 'application/json';
+      if (['GET', 'HEAD'].includes(req.method)) {
+        if (url.pathname === '/_portal/submissions' && submissions) return redirect(res, `/submissions${url.search}`, 308);
+        if (url.pathname === '/_portal/upload-transcript' && transcriptUploads) return redirect(res, `/upload-transcript${url.search}`, 308);
+      }
+      const submissionsPageRefresh = url.pathname === '/submissions' && req.headers.accept === 'application/json';
       jsonResponse ||= submissionsPageRefresh;
       if (serveAssets && url.pathname.startsWith('/_next/static/') && ['GET', 'HEAD'].includes(req.method)) {
         // Hand Next.js the normalized path that was checked, not raw dot segments that could resolve elsewhere.
@@ -225,12 +229,13 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       if (url.pathname === '/api/me') {
         return json(res, 200, session.user);
       }
-      if (url.pathname === '/_portal/upload-transcript' && transcriptUploads) {
+      // Match only the exact page paths so projects with the same names retain their directory URLs.
+      if (url.pathname === '/upload-transcript' && transcriptUploads) {
         const submissionsEnabled = Boolean(submissions);
         if (renderPage) return await renderPage(req, res, { kind: 'upload', user, submissionsEnabled, today: sydneyParts().date });
         return page(req, res, uploadPage(user, submissionsEnabled));
       }
-      if (url.pathname === '/_portal/submissions' && submissions) {
+      if (url.pathname === '/submissions' && submissions) {
         const items = await submissions.listByUser(user.id, {
           readPassword: req.method === 'GET' ? readSubmissionPassword : undefined,
           onPasswordError: () => logger.warn?.('Could not read a submission report password'),

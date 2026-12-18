@@ -183,8 +183,6 @@ h2 { font-size: 20px; font-weight: 700; }
 .submission-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
 .submission-title h2 { margin: 0; font-size: 16px; }
 .submission-row p { margin: 4px 0 0; font-size: 14px; }
-.submission-time-pending { visibility: hidden; }
-@media (scripting: none) { .submission-time-pending { visibility: visible; } }
 .submission-status { padding: 3px 9px; background: #eeeef0; }
 .submission-status[data-status="processing"], .submission-status[data-status="unconfirmed"] { background: #fff3cd; color: #745315; }
 .submission-status[data-status="completed"] { background: #edf7f1; color: #067957; }

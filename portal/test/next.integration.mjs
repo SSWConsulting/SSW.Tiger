@@ -28,8 +28,13 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   const headers = { Cookie: `__Host-tiger_session=${id}` };
   const reportBody = '<html><body>Password-protected report fixture</body></html>';
   const reports = {
-    async *listBlobsFlat() {
-      yield { name: 'demo/2026-10-28-100000/index.html', metadata: { displayname: 'Demo%20Project' } };
+    async *listBlobsFlat({ prefix = '' } = {}) {
+      const blobs = [
+        { name: 'demo/2026-10-28-100000/index.html', metadata: { displayname: 'Demo%20Project' } },
+        { name: 'submissions/2026-10-28-100000/index.html', metadata: { displayname: 'Submissions%20Project' } },
+        { name: 'upload-transcript/2026-10-28-100000/index.html', metadata: { displayname: 'Upload%20Transcript%20Project' } },
+      ];
+      yield* blobs.filter(blob => blob.name.startsWith(prefix));
     },
     getBlockBlobClient() { return { async download() {
       return { contentType: 'text/html', readableStreamBody: Readable.from([reportBody]) };
@@ -116,12 +121,28 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal((await request(asset)).status, 200);
   assert.equal((await request(asset, { headers: { Host: 'evil.test' } })).status, 421);
   assert.equal(await (await request('/demo/2026-10-28-100000/', { headers })).text(), reportBody);
-  assert.match(rootHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
+  assert.match(rootHtml, /href="\/upload-transcript"[^>]*>Generate report/);
   assert.match(rootHtml, /aria-label="Contains password-protected reports"/);
-  assert.match(rootHtml, /href="\/_portal\/submissions"[^>]*>My uploads/);
-  assert.equal((await request('/_portal/submissions')).status, 302);
+  assert.match(rootHtml, /href="\/submissions"[^>]*>My uploads/);
+  for (const path of ['/submissions', '/upload-transcript']) {
+    const entry = await request(path);
+    assert.equal(entry.status, 302);
+    assert.equal(entry.headers.get('location'), `/auth/login?returnTo=${encodeURIComponent(path)}`);
+    const oldPage = await request(`/_portal${path}?tab=all`, { headers });
+    assert.equal(oldPage.status, 308);
+    assert.equal(oldPage.headers.get('location'), `${path}?tab=all`);
+    const oldHead = await request(`/_portal${path}`, { method: 'HEAD' });
+    assert.equal(oldHead.status, 308);
+    assert.equal(oldHead.headers.get('location'), path);
+  }
+  for (const [path, title] of [['/submissions/', 'Submissions Project'], ['/upload-transcript/', 'Upload Transcript Project']]) {
+    const project = await request(path, { headers });
+    assert.equal(project.status, 200);
+    assert.match(await project.text(), new RegExp(`<h1>${title}</h1>`));
+    assert.equal(await (await request(`${path}2026-10-28-100000/`, { headers })).text(), reportBody);
+  }
   assert.equal((await request('/api/v1/submissions')).status, 401);
-  const uploadPage = await request('/_portal/upload-transcript', { headers });
+  const uploadPage = await request('/upload-transcript', { headers });
   assert.equal(uploadPage.status, 200);
   const uploadHtml = await uploadPage.text();
   assert.match(uploadHtml, /accept="\.vtt"/);
@@ -137,7 +158,6 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   const styles = await portalCss.text();
   assert.match(styles, /--primary:\s*#cc4141/i);
   assert.match(styles, /\.bg-primary\{/);
-  assert.equal((await request('/_portal/upload-transcript')).status, 302);
 
   const contentType = 'multipart/form-data; boundary=test-boundary';
   const body = (filename, transcript) => [
@@ -164,29 +184,32 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal(submitted.upload.meetingDate, '2026-11-03');
   assert.equal(submitted.upload.bytes.toString(), vtt);
   assert.equal(submitted.actor.id, user.id);
-  const history = await request('/_portal/submissions', { headers });
+  const history = await request('/submissions', { headers });
   assert.equal(history.status, 200);
   const historyHtml = await history.text();
   assert.match(historyHtml, /<h1>My uploads<\/h1>/);
-  assert.match(historyHtml, /<p class="submission-time-pending"><time dateTime="[^"]+">Submitted \d/);
+  assert.match(historyHtml, /<submission-local-time datetime="[^"]+"><time dateTime="[^"]+">Submitted \d/);
+  const localTimeRegistration = historyHtml.indexOf("customElements.define('submission-local-time'");
+  assert.ok(localTimeRegistration >= 0 && localTimeRegistration < historyHtml.indexOf('<submission-local-time'));
+  assert.doesNotMatch(historyHtml, /submission-time-pending/);
   assert.doesNotMatch(historyHtml, /Submitted …/);
-  assert.match(historyHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
+  assert.match(historyHtml, /href="\/upload-transcript"[^>]*>Generate report/);
   assert.match(historyHtml, /submission-upload-1.*Queued/);
   assert.doesNotMatch(historyHtml, /Private submission/);
   assert.equal(passwordReads.length, 0);
   records[1].status = 'processing';
-  const processing = await request('/_portal/submissions', { headers });
+  const processing = await request('/submissions', { headers });
   assert.match(await processing.text(), /data-status="processing">Processing</);
   for (const [stage, label] of [['preparing', 'Preparing transcript'], ['generating', 'Analysing and generating report'], ['publishing', 'Publishing report']]) {
     records[1].processingStage = stage;
-    const stagePage = await request('/_portal/submissions', { headers });
+    const stagePage = await request('/submissions', { headers });
     assert.match(await stagePage.text(), new RegExp(`data-status="processing">${label}<`));
-    const stageRefresh = await request('/_portal/submissions', { headers: { ...headers, Accept: 'application/json' } });
+    const stageRefresh = await request('/submissions', { headers: { ...headers, Accept: 'application/json' } });
     assert.equal((await stageRefresh.json()).submissions[0].processingStage, stage);
   }
   const recentUpdate = records[1].updatedAt;
   records[1].updatedAt = new Date(Date.now() - 91 * 60 * 1000).toISOString();
-  const stale = await request('/_portal/submissions', { headers });
+  const stale = await request('/submissions', { headers });
   assert.match(await stale.text(), /data-status="unconfirmed">Status unavailable</);
   records[1].updatedAt = recentUpdate;
   records[1].status = 'completed';
@@ -198,30 +221,33 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.deepEqual([listed.requestId, listed.status, listed.dashboardPath], ['upload-1', 'completed', records[1].dashboardPath]);
   assert.equal('dashboardPassword' in listed, false);
   const refreshHeaders = { Accept: 'application/json' };
-  assert.equal((await request('/_portal/submissions', { headers: refreshHeaders })).status, 401);
-  const otherPage = await request(`/_portal/submissions?ownerId=${user.id}`, { headers: otherHeaders });
+  assert.equal((await request('/submissions', { headers: refreshHeaders })).status, 401);
+  const oldRefresh = await request('/_portal/submissions', { headers: { ...headers, ...refreshHeaders } });
+  assert.equal(oldRefresh.status, 308);
+  assert.equal(oldRefresh.headers.get('location'), '/submissions');
+  const otherPage = await request(`/submissions?ownerId=${user.id}`, { headers: otherHeaders });
   assert.doesNotMatch(await otherPage.text(), /UPLOAD-PASS-1111|submission-upload-1/);
-  const otherRefresh = await request(`/_portal/submissions?ownerId=${user.id}`, { headers: { ...otherHeaders, ...refreshHeaders } });
+  const otherRefresh = await request(`/submissions?ownerId=${user.id}`, { headers: { ...otherHeaders, ...refreshHeaders } });
   assert.deepEqual((await otherRefresh.json()).submissions.map(item => item.requestId), ['another-upload']);
   assert.equal(passwordReads.length, 0);
 
-  const refreshed = await request('/_portal/submissions', { headers: { ...headers, ...refreshHeaders } });
+  const refreshed = await request('/submissions', { headers: { ...headers, ...refreshHeaders } });
   assert.match(refreshed.headers.get('cache-control'), /private.*no-store/);
   assert.equal((await refreshed.json()).submissions[0].dashboardPassword, currentPassword);
-  const readyPage = await request('/_portal/submissions', { headers });
+  const readyPage = await request('/submissions', { headers });
   assert.match(readyPage.headers.get('cache-control'), /private.*no-store/);
   const readyHtml = await readyPage.text();
   assert.match(readyHtml, /data-status="completed">Completed</);
   assert.match(readyHtml, /Password: <code>UPLOAD-PASS-1111<\/code>/);
 
   currentPassword = 'UPLOAD-PASS-2222';
-  const rotated = await (await request('/_portal/submissions', { headers })).text();
+  const rotated = await (await request('/submissions', { headers })).text();
   assert.match(rotated, /Password: <code>UPLOAD-PASS-2222<\/code>/);
   assert.doesNotMatch(rotated, /UPLOAD-PASS-1111/);
   assert.equal('dashboardPassword' in records[1], false);
 
   failKeyRead = true;
-  const failedRead = await (await request('/_portal/submissions', { headers })).text();
+  const failedRead = await (await request('/submissions', { headers })).text();
   assert.match(failedRead, /Contact the TIGER owner for the password/);
   assert.match(failedRead, /Open dashboard/);
   assert.doesNotMatch(failedRead, /UPLOAD-PASS-2222/);
@@ -229,13 +255,13 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   records[1].passwordProtected = false;
   failKeyRead = false;
   passwordEnabled = false;
-  const publicReport = await (await request('/_portal/submissions', { headers })).text();
+  const publicReport = await (await request('/submissions', { headers })).text();
   assert.doesNotMatch(publicReport, /UPLOAD-PASS-2222|Contact the TIGER owner/);
   passwordEnabled = true;
-  const protectedLater = await (await request('/_portal/submissions', { headers })).text();
+  const protectedLater = await (await request('/submissions', { headers })).text();
   assert.match(protectedLater, /Password: <code>UPLOAD-PASS-2222<\/code>/);
   failKeyRead = true;
-  const protectedLaterFailedRead = await (await request('/_portal/submissions', { headers })).text();
+  const protectedLaterFailedRead = await (await request('/submissions', { headers })).text();
   assert.match(protectedLaterFailedRead, /Contact the TIGER owner for the password/);
   const legacy = await request('/demo/?tab=all', { headers: { Host: 'dashboards.sswtiger.com' } });
   assert.equal(legacy.status, 308);
@@ -244,6 +270,9 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   container.documents.set(user.id, { ...document, isActive: false });
   assert.equal((await request('/', { headers })).status, 403);
   assert.equal((await request('/demo/', { headers })).status, 403);
+  assert.equal((await request('/submissions', { headers })).status, 403);
+  assert.equal((await request('/upload-transcript', { headers })).status, 403);
+  assert.equal((await request('/submissions', { headers: { ...headers, ...refreshHeaders } })).status, 403);
   assert.equal((await request('/api/v1/submissions', { headers })).status, 403);
   assert.equal((await submit({ ...headers, Origin: config.origin })).status, 403);
 });

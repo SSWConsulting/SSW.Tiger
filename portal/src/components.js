@@ -69,8 +69,8 @@ export function ProjectsPage({ projects, user, uploadEnabled, submissionsEnabled
       h('div', { className: 'title-row' }, h('h1', null, 'All projects'), projects.length > 0 && h(PortalBadge, { className: 'count' }, projects.length)),
       projects.length > 0 && h('p', null, 'The latest meeting reports from each project.')),
     h('div', { className: 'portal-actions' },
-      submissionsEnabled && h(PortalButton, { asChild: true, variant: 'outline' }, h('a', { href: '/_portal/submissions' }, 'My uploads')),
-      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/_portal/upload-transcript' }, 'Generate report')))),
+      submissionsEnabled && h(PortalButton, { asChild: true, variant: 'outline' }, h('a', { href: '/submissions' }, 'My uploads')),
+      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/upload-transcript' }, 'Generate report')))),
     projects.length > 0
       ? h('section', { 'aria-label': 'Projects', className: 'project-grid' }, ...projects.map((project, index) => h(ProjectCard, { key: project.project, project, index })))
       : h(PortalEmpty, { role: 'region', 'aria-label': 'Projects', className: 'empty' }, h(PortalEmptyMedia, null, h(Folder, { 'aria-hidden': true })),

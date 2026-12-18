@@ -21,7 +21,7 @@ export function uploadPage(user, submissionsEnabled) {
 }
 
 export function submissionsPage(user, items, uploadEnabled) {
-  return reactPage('My uploads', createElement(SubmissionsPage, { user, items, uploadEnabled, useBrowserTimeZone: false }));
+  return reactPage('My uploads', createElement(SubmissionsPage, { user, items, uploadEnabled }));
 }
 
 export function projectPage(project, user) {

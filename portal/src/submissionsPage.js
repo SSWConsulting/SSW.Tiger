@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useLayoutEffect, useState } from 'react';
+import { createElement as h, useEffect, useState } from 'react';
 import { PortalLayout, PortalBreadcrumb } from './components.js';
 import { Alert, AlertDescription } from '../dist/ui/alert.js';
 import { PortalBadge, PortalButton, PortalCard, PortalEmpty } from './portalUi.js';
@@ -15,6 +15,23 @@ const dateFormatOptions = {
 };
 const sydneyDateFormat = new Intl.DateTimeFormat('en-AU', { ...dateFormatOptions, timeZone: 'Australia/Sydney' });
 
+// Register before parsing the list. The shadow DOM localizes the time without changing React's server-rendered markup.
+const localTimeScript = `(() => {
+  if (customElements.get('submission-local-time')) return;
+  const formatter = new Intl.DateTimeFormat('en-AU', ${JSON.stringify(dateFormatOptions)});
+  customElements.define('submission-local-time', class extends HTMLElement {
+    static observedAttributes = ['datetime'];
+    attributeChangedCallback(name, previous, value) {
+      if (!value) return;
+      const time = document.createElement('time');
+      time.dateTime = value;
+      time.textContent = 'Submitted ' + formatter.format(new Date(value));
+      const root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });
+      root.replaceChildren(time);
+    }
+  });
+})();`;
+
 function formatDuration(item) {
   if (!['completed', 'failed'].includes(item.status)) return '';
   const elapsed = Date.parse(item.updatedAt) - Date.parse(item.submittedAt);
@@ -26,21 +43,11 @@ function formatDuration(item) {
   return `${Math.floor(minutes / 60)}h${remainder ? ` ${remainder}m` : ''}`;
 }
 
-export function SubmissionsPage({ user, items: initialItems, uploadEnabled, useBrowserTimeZone = true }) {
+export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
   const [items, setItems] = useState(initialItems);
   const [error, setError] = useState('');
   const [accessLost, setAccessLost] = useState(false);
   const [refresh, setRefresh] = useState(0);
-  const [dateFormat, setDateFormat] = useState(null);
-
-  useLayoutEffect(() => {
-    if (useBrowserTimeZone) setDateFormat(new Intl.DateTimeFormat('en-AU', dateFormatOptions));
-  }, [useBrowserTimeZone]);
-
-  // Reserve the timestamp's space during SSR, then reveal the browser-local time before repainting.
-  const pendingTime = useBrowserTimeZone && !dateFormat;
-  const submittedDateFormat = dateFormat ?? sydneyDateFormat;
-
   useEffect(() => {
     const controller = new AbortController();
     let pending = initialItems.some(isPending);
@@ -48,7 +55,7 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled, useB
 
     async function load() {
       try {
-        const response = await fetch('/_portal/submissions', {
+        const response = await fetch('/submissions', {
           headers: { Accept: 'application/json' }, signal: controller.signal,
         });
         if (controller.signal.aborted) return;
@@ -83,10 +90,11 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled, useB
       h('div', null,
         h('h1', null, 'My uploads'),
         h('p', null, 'Track the progress and reports of the transcripts you upload.')),
-      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/_portal/upload-transcript' }, 'Generate report'))),
+      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/upload-transcript' }, 'Generate report'))),
     error && h(Alert, { variant: 'destructive', className: 'submission-refresh-error border-destructive/30' },
-      h(AlertDescription, { className: 'flex flex-wrap items-center gap-1 text-destructive' }, error, ' ', accessLost ? h(PortalButton, { asChild: true, variant: 'link', size: 'sm', className: 'p-0 h-auto' }, h('a', { href: '/_portal/submissions' }, 'Refresh page'))
+      h(AlertDescription, { className: 'flex flex-wrap items-center gap-1 text-destructive' }, error, ' ', accessLost ? h(PortalButton, { asChild: true, variant: 'link', size: 'sm', className: 'p-0 h-auto' }, h('a', { href: '/submissions' }, 'Refresh page'))
         : h(PortalButton, { type: 'button', variant: 'link', size: 'sm', className: 'p-0 h-auto', onClick: () => setRefresh(value => value + 1) }, 'Retry'))),
+    h('script', { dangerouslySetInnerHTML: { __html: localTimeScript } }),
     items.length ? h('ul', { className: 'submissions-list' }, items.map(item => {
       const date = new Date(item.submittedAt);
       const duration = formatDuration(item);
@@ -98,8 +106,9 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled, useB
           h('div', { className: 'submission-title' },
             h('h2', null, item.displayName),
             h(PortalBadge, { className: 'submission-status', 'data-status': item.status }, statusLabel)),
-          h('p', { className: pendingTime ? 'submission-time-pending' : undefined },
-            Number.isNaN(date.getTime()) ? '' : h('time', { dateTime: item.submittedAt }, `Submitted ${submittedDateFormat.format(date)}`),
+          h('p', null,
+            Number.isNaN(date.getTime()) ? '' : h('submission-local-time', { datetime: date.toISOString() },
+              h('time', { dateTime: item.submittedAt }, `Submitted ${sydneyDateFormat.format(date)}`)),
             duration && ` · took ${duration}`),
           item.status === 'failed' && item.failureReason && h('p', null, item.failureReason),
           item.status === 'completed' && item.passwordProtected &&
