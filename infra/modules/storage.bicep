@@ -6,6 +6,8 @@ param project string
 param environment string
 param location string = resourceGroup().location
 param costCategoryTag object
+param managedIdentityPrincipalId string
+param manageTranscriptUploadRoles bool = false
 
 // Storage account names must be 3-24 chars, lowercase alphanumeric only
 var baseName = toLower(replace(replace('sa${project}${environment}', '-', ''), '_', ''))
@@ -42,6 +44,32 @@ resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-0
 resource transcriptQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
   parent: queueService
   name: 'transcript-notifications'
+}
+
+resource transcriptSubmissions 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'transcript-submissions'
+  properties: { publicAccess: 'None' }
+}
+
+resource transcriptBlobContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (manageTranscriptUploadRoles) {
+  name: guid(transcriptSubmissions.id, managedIdentityPrincipalId, 'transcript-blob-data-contributor')
+  scope: transcriptSubmissions
+  properties: {
+    principalId: managedIdentityPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+  }
+}
+
+resource transcriptQueueSender 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (manageTranscriptUploadRoles) {
+  name: guid(transcriptQueue.id, managedIdentityPrincipalId, 'transcript-queue-message-sender')
+  scope: transcriptQueue
+  properties: {
+    principalId: managedIdentityPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a')
+  }
 }
 
 output name string = storageAccount.name

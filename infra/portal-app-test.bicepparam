@@ -9,6 +9,7 @@ param identityServerIssuer = 'https://app-ssw-ident-staging-api.azurewebsites.ne
 param oidcClientId = 'ssw-tiger-portal'
 param apiAudience = 'tiger'
 param dashboardStorageAccountName = 'satigertestweb'
+param transcriptStorageAccountName = 'satigertest'
 param dashboardContainer = 'reports'
 param managedIdentityName = 'id-tiger-test'
 param sharedPlanName = 'plan-tiger-portal-test'

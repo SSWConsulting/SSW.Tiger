@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "start": "NODE_ENV=production node src/server.js",
-    "test": "node --test test/*.test.js",
-    "dev": "node src/server.js --dev",
-    "build": "node scripts/build.mjs",
-    "test:next": "npm run build && NODE_ENV=production node --test test/next.integration.mjs"
+    "test": "npm run build:ui && npm run build:css && node --test test/*.test.js",
+    "dev": "npm run build:ui && npm run build:css && node src/server.js --dev",
+    "build": "npm run build:ui && npm run build:css && node scripts/build.mjs",
+    "test:next": "npm run build && NODE_ENV=production node --test test/next.integration.mjs",
+    "build:css": "tailwindcss -i ./src/styles/portal.css -o ./dist/portal.css --minify",
+    "build:ui": "esbuild src/ui/*.tsx --bundle --splitting --packages=external --format=esm --platform=neutral --jsx=automatic --tsconfig=jsconfig.json --outdir=dist/ui"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -16,12 +18,23 @@
   "dependencies": {
     "@azure/cosmos": "^4.10.1",
     "@azure/identity": "4.13.0",
+    "@azure/keyvault-secrets": "^4.12.0",
     "@azure/storage-blob": "^12.27.0",
+    "@tailwindcss/cli": "4.3.5",
+    "class-variance-authority": "0.7.1",
+    "cn": "0.5.2",
+    "date-fns": "4.4.0",
+    "esbuild": "0.28.2",
     "jose": "^6.2.13",
-    "next": "16.4.3",
+    "lucide-react": "1.94.0",
+    "next": "16.5.2",
     "openid-client": "^6.0.0",
+    "radix-ui": "1.9.1",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-day-picker": "9.14.0",
+    "react-dom": "19.3.1",
+    "tailwindcss": "4.3.5",
+    "tw-animate-css": "1.5.0"
   },
   "overrides": {
     "uuid": "11.1.1"

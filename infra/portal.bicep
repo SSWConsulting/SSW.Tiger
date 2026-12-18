@@ -11,8 +11,11 @@ param oidcClientId string = 'ssw-tiger-portal'
 param apiAudience string = 'tiger'
 param cosmosAccountName string = 'cosmos-${project}-${environment}'
 param cosmosDatabaseName string = 'tiger'
+param keyVaultName string = take(toLower('kv-${project}-${environment}'), 24)
 param dashboardStorageAccountName string
 param dashboardContainer string = 'reports'
+@description('Function runtime storage account for transcript uploads. Leave empty until the upload pipeline is deployed.')
+param transcriptStorageAccountName string = ''
 param manageRoleAssignments bool = false
 param bindCustomDomains bool = false
 // Reuse the processor identity for the selected environment; do not create another identity.
@@ -93,6 +96,15 @@ resource userWriter 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@20
     scope: '${cosmos.id}/dbs/${database.name}/colls/${users.name}'
   }
 }
+resource submissionWriter 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-11-15' = if (manageRoleAssignments) {
+  parent: cosmos
+  name: guid(cosmos.id, identity.id, 'portal-submissions')
+  properties: {
+    principalId: identity.properties.principalId
+    roleDefinitionId: '${cosmos.id}/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002'
+    scope: '${cosmos.id}/dbs/${database.name}/colls/submissions'
+  }
+}
 // Allow read-only access to meeting summaries while preserving existing write access to the users container.
 resource meetingReader 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-11-15' = if (manageRoleAssignments) {
   parent: cosmos
@@ -141,8 +153,10 @@ resource app 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'OIDC_API_AUDIENCE', value: apiAudience }
         { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
         { name: 'COSMOS_DATABASE', value: database.name }
+        { name: 'KEY_VAULT_URL', value: 'https://${keyVaultName}${az.environment().suffixes.keyvaultDns}' }
         { name: 'DASHBOARD_STORAGE_ACCOUNT', value: dashboardStorageAccountName }
         { name: 'DASHBOARD_CONTAINER', value: dashboardContainer }
+        { name: 'TRANSCRIPT_STORAGE_ACCOUNT', value: transcriptStorageAccountName }
         { name: 'PORTAL_SESSION_CONTAINER', value: 'portal-sessions' }
         { name: 'PORTAL_USER_CONTAINER', value: users.name }
       ]

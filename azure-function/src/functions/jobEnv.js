@@ -20,13 +20,24 @@ function buildJobEnv({
   restartUrl,
   skipSubjectFilter,
   subjectOverride,
+  upload,
   env = process.env,
 }) {
   return [
     // Dynamic values passed from queue message
-    { name: "GRAPH_USER_ID", value: userId },
-    { name: "GRAPH_MEETING_ID", value: meetingId },
-    { name: "GRAPH_TRANSCRIPT_ID", value: transcriptId },
+    ...(upload ? [
+      { name: "TRANSCRIPT_SOURCE_TYPE", value: "uploadedTranscript" },
+      { name: "TRANSCRIPT_STORAGE_ACCOUNT", value: upload.source.storageAccount },
+      { name: "TRANSCRIPT_BLOB_NAME", value: upload.source.blobName },
+      { name: "UPLOAD_REQUEST_ID", value: upload.requestId },
+      { name: "UPLOAD_FILENAME", value: upload.source.fileName },
+      { name: "UPLOAD_PROJECT_NAME", value: upload.project.displayName },
+      { name: "UPLOAD_PROJECT_SLUG", value: upload.project.slug },
+    ] : [
+      { name: "GRAPH_USER_ID", value: userId },
+      { name: "GRAPH_MEETING_ID", value: meetingId },
+      { name: "GRAPH_TRANSCRIPT_ID", value: transcriptId },
+    ]),
     // Execution tracking for cancel functionality
     { name: "JOB_EXECUTION_ID", value: executionId },
     { name: "CANCEL_URL", value: cancelUrl },
@@ -58,7 +69,7 @@ function buildJobEnv({
     { name: "CLAUDE_MODEL", value: env.CLAUDE_MODEL || "" },
     // Transcript hub: all four or none. The private key secret is only declared on
     // jobs deployed with transcriptHubRepo set, so a lone secretRef would dangle.
-    ...(env.TRANSCRIPT_HUB_REPO
+    ...(!upload && env.TRANSCRIPT_HUB_REPO
       ? [
           { name: "TRANSCRIPT_HUB_REPO", value: env.TRANSCRIPT_HUB_REPO },
           { name: "TRANSCRIPT_HUB_APP_ID", value: env.TRANSCRIPT_HUB_APP_ID || "" },

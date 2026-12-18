@@ -126,6 +126,7 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'DASHBOARD_STORAGE_ACCOUNT', value: dashboardStorageAccountName }
         { name: 'DASHBOARD_BASE_URL', value: dashboardBaseUrl }
         { name: 'DASHBOARD_CONTAINER', value: dashboardContainer }
+        { name: 'TRANSCRIPT_STORAGE_ACCOUNT', value: storageAccountName }
         // Passed through to Container App Job at start time
         { name: 'COSMOS_ENDPOINT', value: cosmosEndpoint }
         { name: 'COSMOS_PROJECT_POLICIES_CONTAINER', value: 'projectPolicies' }

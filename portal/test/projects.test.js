@@ -73,12 +73,48 @@ test('published meetings keep Cosmos people and metrics without adding unpublish
   await assert.rejects(listProjects(reports, 'yak', meetings), /Cosmos unavailable/);
 });
 
+test('protection indicators identify published protected reports without marking unrelated reports', async () => {
+  const { listProjects } = await import('../src/storage.js');
+  const { projectPage, projectsPage } = await import('../src/views.js');
+  const reports = { async *listBlobsFlat({ prefix = '' }) {
+    for (const name of ['protected/2026-12-01/index.html', 'protected/2026-12-02/index.html', 'open/2026-12-01/index.html']) {
+      if (name.startsWith(prefix)) yield { name };
+    }
+  } };
+  const records = [
+    { projectName: 'protected', meetingId: '2026-12-01' },
+    { projectName: 'open', meetingId: 'unpublished' },
+  ];
+  const meetingSecurity = { items: { query({ query, parameters }) {
+    assert.match(query, /^SELECT c\.projectName, c\.meetingId FROM c/);
+    assert.match(query, /c\.passwordEnabled = true/);
+    const project = parameters.find(parameter => parameter.name === '@project')?.value;
+    return { async fetchAll() { return { resources: records.filter(record => !project || record.projectName === project) }; } };
+  } } };
+  const projects = await listProjects(reports, undefined, undefined, { meetingSecurity });
+  const protectedProject = projects.find(item => item.project === 'protected');
+  assert.deepEqual(protectedProject.meetings.map(meeting => meeting.passwordProtected), [false, true]);
+  assert.equal(projects.find(item => item.project === 'open').meetings[0].passwordProtected, false);
+  const home = projectsPage(projects, { name: 'Staff' });
+  assert.equal(home.match(/aria-label="Contains password-protected reports"/g).length, 1);
+  assert.equal(home.match(/aria-label="Password-protected report"/g).length, 1);
+  const [detail] = await listProjects(reports, 'protected', undefined, { meetingSecurity });
+  assert.equal(projectPage(detail, { name: 'Staff' }).match(/aria-label="Password-protected report"/g).length, 1);
+
+  let reportedError = false;
+  meetingSecurity.items.query = () => { throw new Error('Protection status unavailable'); };
+  const available = await listProjects(reports, undefined, undefined, { meetingSecurity, onSecurityError: () => { reportedError = true; } });
+  assert.equal(reportedError, true);
+  assert.equal(available.length, 2);
+  assert.doesNotMatch(projectsPage(available, { name: 'Staff' }), /aria-label="(?:Contains )?[Pp]assword-protected/);
+});
+
 
 test('machine suffixes never become visible meeting titles', async () => {
-  for (const id of ['2026-08-21-152902-e1920a4b', '2026-08-21-152902', '2026-08-21-1529-e1920a4b']) {
+  for (const id of ['2026-08-21-152902', '2026-08-21-1529-e1920a4b']) {
     assert.equal(meetingSummary(id).title, 'Meeting · 15:29');
   }
-  for (const id of ['2026-08-21-e1920a4b', '2026-08-21-256199-e1920a4b', '2026-08-21', 'e1920a4b']) {
+  for (const id of ['2026-08-21-152902-e1920a4b', '2026-08-21-e1920a4b', '2026-08-21-256199-e1920a4b', '2026-08-21', 'e1920a4b']) {
     assert.equal(meetingSummary(id).title, 'Meeting');
   }
   const { projectPage, projectsPage } = await import('../src/views.js');
@@ -87,11 +123,11 @@ test('machine suffixes never become visible meeting titles', async () => {
     { ...meetingSummary('2026-08-21-sprint-review'), title: 'A long meeting title <with details> & follow-up' },
   ] };
   for (const html of [projectPage(project, { name: 'Staff' }), projectsPage([project], { name: 'Staff' })]) {
-    assert.match(html, /<strong title="Meeting · 15:29(?: · 6 people)?">Meeting · 15:29<\/strong>/);
+    assert.match(html, /<strong title="Meeting(?: · 6 people)?">Meeting<\/strong>/);
     assert.match(html, /Friday · 21\/08\/2026/);
     assert.match(html, /6 people/);
     assert.match(html, /href="\/yak\/2026-08-21-152902-e1920a4b\/"/);
-    assert.doesNotMatch(html.replace(/href="[^"]*"/g, ''), /e1920a4b|152902/);
+    assert.doesNotMatch(html.replace(/href="[^"]*"/g, ''), /e1920a4b|152902|15:29/);
     assert.match(html, /A long meeting title &lt;with details&gt; &amp; follow-up/);
   }
 });
@@ -104,14 +140,14 @@ test('home keeps calendar tiles without metric chips, while project pages retain
     meetingSummary('kickoff'),
   ] };
   const home = projectsPage([project], { name: 'Staff' });
-  assert.match(home, /title="Meeting · 15:29 · 6 people"/);
-  assert.doesNotMatch(home, /class="meeting-chip"|45 min|4 action items/);
+  assert.match(home, /title="Meeting · 6 people"/);
+  assert.doesNotMatch(home, /\bmeeting-chip\b|45 min|4 action items/);
   assert.match(home, /class="date-month">Aug/);
   assert.match(home, /class="date-day">21/);
   assert.match(home, /date-tile-blank/);
   const detail = projectPage(project, { name: 'Staff' });
-  assert.match(detail, /class="meeting-chip">6 people/);
-  assert.match(detail, /class="meeting-chip">45 min/);
-  assert.match(detail, /class="meeting-chip">4 action items/);
+  assert.match(detail, /data-slot="badge"[^>]*>6 people/);
+  assert.match(detail, /data-slot="badge"[^>]*>45 min/);
+  assert.match(detail, /data-slot="badge"[^>]*>4 action items/);
   assert.doesNotMatch(detail, /class="date-tile"/);
 });

@@ -94,4 +94,23 @@ describe("buildJobEnv", () => {
       "SSW Design - Sprint Review",
     );
   });
+
+  it("passes uploaded Blob details and keeps private report publication", () => {
+    const built = buildJobEnv({
+      upload: {
+        source: { storageAccount: "satigertest", blobName: "submissions/id/file.vtt", fileName: "file.vtt" },
+        project: { slug: "demo", displayName: "Demo" },
+      },
+      env: { DASHBOARD_CONTAINER: "reports", TRANSCRIPT_HUB_REPO: "o/r" },
+    });
+    const byName = Object.fromEntries(built.map(({ name, value }) => [name, value]));
+    assert.equal(byName.TRANSCRIPT_SOURCE_TYPE, "uploadedTranscript");
+    assert.equal(byName.TRANSCRIPT_STORAGE_ACCOUNT, "satigertest");
+    assert.equal(byName.TRANSCRIPT_BLOB_NAME, "submissions/id/file.vtt");
+    assert.equal(byName.UPLOAD_FILENAME, "file.vtt");
+    assert.equal(byName.UPLOAD_PROJECT_NAME, "Demo");
+    assert.equal(byName.UPLOAD_PROJECT_SLUG, "demo");
+    assert.equal(byName.DASHBOARD_CONTAINER, "reports");
+    assert.ok(!built.some(({ name }) => name === "GRAPH_MEETING_ID" || name.startsWith("TRANSCRIPT_HUB")));
+  });
 });

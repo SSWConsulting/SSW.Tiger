@@ -1,12 +1,18 @@
 import Head from 'next/head';
 import { createElement as h } from 'react';
 import { ProjectPage, ProjectsPage } from '../src/components.js';
+import { UploadPage } from '../src/uploadPage.js';
+import { SubmissionsPage } from '../src/submissionsPage.js';
 
-export default function PortalPage({ kind, projects, project, user }) {
-  const title = kind === 'project' ? project.displayName : 'All projects';
+export default function PortalPage({ kind, projects, project, user, uploadEnabled, submissionsEnabled, items, today }) {
+  const titles = { upload: 'Upload transcript', submissions: 'My uploads' };
+  const title = kind === 'project' ? project.displayName : titles[kind] || 'All projects';
+  const content = kind === 'upload' ? h(UploadPage, { user, submissionsEnabled, today })
+    : kind === 'submissions' ? h(SubmissionsPage, { user, items, uploadEnabled })
+    : kind === 'project' ? h(ProjectPage, { project, user }) : h(ProjectsPage, { projects, user, uploadEnabled, submissionsEnabled });
   return h('div', null,
     h(Head, null, h('title', null, `${title} | SSW TIGER`)),
-    kind === 'project' ? h(ProjectPage, { project, user }) : h(ProjectsPage, { projects, user }));
+    content);
 }
 
 export function getServerSideProps({ req, res }) {
