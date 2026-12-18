@@ -1,5 +1,7 @@
-import { createElement as h, useEffect, useState } from 'react';
-import { PortalLayout } from './components.js';
+import { createElement as h, useEffect, useLayoutEffect, useState } from 'react';
+import { PortalLayout, PortalBreadcrumb } from './components.js';
+import { Alert, AlertDescription } from '../dist/ui/alert.js';
+import { PortalBadge, PortalButton, PortalCard, PortalEmpty } from './portalUi.js';
 
 const STATUS_LABELS = {
   accepted: 'Queued', processing: 'Processing', completed: 'Completed', failed: 'Failed', unconfirmed: 'Status unavailable',
@@ -8,6 +10,10 @@ const PROCESSING_LABELS = {
   preparing: 'Preparing transcript', generating: 'Analysing and generating report', publishing: 'Publishing report',
 };
 const isPending = item => ['accepted', 'processing'].includes(item.status);
+const dateFormatOptions = {
+  day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit',
+};
+const sydneyDateFormat = new Intl.DateTimeFormat('en-AU', { ...dateFormatOptions, timeZone: 'Australia/Sydney' });
 
 function formatDuration(item) {
   if (!['completed', 'failed'].includes(item.status)) return '';
@@ -20,18 +26,20 @@ function formatDuration(item) {
   return `${Math.floor(minutes / 60)}h${remainder ? ` ${remainder}m` : ''}`;
 }
 
-export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
+export function SubmissionsPage({ user, items: initialItems, uploadEnabled, useBrowserTimeZone = true }) {
   const [items, setItems] = useState(initialItems);
   const [error, setError] = useState('');
   const [accessLost, setAccessLost] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [dateFormat, setDateFormat] = useState(null);
 
-  useEffect(() => {
-    setDateFormat(new Intl.DateTimeFormat('en-AU', {
-      day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit',
-    }));
-  }, []);
+  useLayoutEffect(() => {
+    if (useBrowserTimeZone) setDateFormat(new Intl.DateTimeFormat('en-AU', dateFormatOptions));
+  }, [useBrowserTimeZone]);
+
+  // Reserve the timestamp's space during SSR, then reveal the browser-local time before repainting.
+  const pendingTime = useBrowserTimeZone && !dateFormat;
+  const submittedDateFormat = dateFormat ?? sydneyDateFormat;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -70,26 +78,28 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
   }, [initialItems, refresh]);
 
   return h(PortalLayout, { user },
-    h('nav', { className: 'breadcrumb', 'aria-label': 'Breadcrumb' }, h('a', { href: '/' }, '← All projects')),
+    h(PortalBreadcrumb),
     h('div', { className: 'heading projects-heading' },
       h('div', null,
         h('h1', null, 'My uploads'),
         h('p', null, 'Track the progress and reports of the transcripts you upload.')),
-      uploadEnabled && h('a', { className: 'button', href: '/_portal/upload-transcript' }, 'Generate report')),
-    error && h('p', { role: 'alert', className: 'submission-refresh-error' },
-      error, ' ', accessLost ? h('a', { href: '/_portal/submissions' }, 'Refresh page')
-        : h('button', { type: 'button', onClick: () => setRefresh(value => value + 1) }, 'Retry')),
+      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/_portal/upload-transcript' }, 'Generate report'))),
+    error && h(Alert, { variant: 'destructive', className: 'submission-refresh-error border-destructive/30' },
+      h(AlertDescription, { className: 'flex flex-wrap items-center gap-1 text-destructive' }, error, ' ', accessLost ? h(PortalButton, { asChild: true, variant: 'link', size: 'sm', className: 'p-0 h-auto' }, h('a', { href: '/_portal/submissions' }, 'Refresh page'))
+        : h(PortalButton, { type: 'button', variant: 'link', size: 'sm', className: 'p-0 h-auto', onClick: () => setRefresh(value => value + 1) }, 'Retry'))),
     items.length ? h('ul', { className: 'submissions-list' }, items.map(item => {
       const date = new Date(item.submittedAt);
       const duration = formatDuration(item);
       const statusLabel = item.status === 'processing' && Object.hasOwn(PROCESSING_LABELS, item.processingStage)
         ? PROCESSING_LABELS[item.processingStage] : STATUS_LABELS[item.status] || STATUS_LABELS.unconfirmed;
-      return h('li', { key: item.requestId, id: `submission-${item.requestId}`, className: 'panel submission-row' },
+      return h('li', { key: item.requestId, id: `submission-${item.requestId}` },
+      h(PortalCard, { className: 'submission-row' },
         h('div', null,
           h('div', { className: 'submission-title' },
             h('h2', null, item.displayName),
-            h('span', { className: 'submission-status', 'data-status': item.status }, statusLabel)),
-          h('p', null, Number.isNaN(date.getTime()) ? '' : `Submitted ${dateFormat ? dateFormat.format(date) : '…'}`,
+            h(PortalBadge, { className: 'submission-status', 'data-status': item.status }, statusLabel)),
+          h('p', { className: pendingTime ? 'submission-time-pending' : undefined },
+            Number.isNaN(date.getTime()) ? '' : h('time', { dateTime: item.submittedAt }, `Submitted ${submittedDateFormat.format(date)}`),
             duration && ` · took ${duration}`),
           item.status === 'failed' && item.failureReason && h('p', null, item.failureReason),
           item.status === 'completed' && item.passwordProtected &&
@@ -97,8 +107,8 @@ export function SubmissionsPage({ user, items: initialItems, uploadEnabled }) {
               ? h('span', null, 'Password: ', h('code', null, item.dashboardPassword))
               : 'Password protected. Contact the TIGER owner for the password.'),
           item.status === 'unconfirmed' && h('p', null, 'Processing could not be confirmed. Check this page again later.')),
-        item.dashboardPath && h('a', { className: 'button', href: item.dashboardPath }, 'Open dashboard'));
-    })) : !error && h('section', { className: 'empty' },
+        item.dashboardPath && h(PortalButton, { asChild: true }, h('a', { href: item.dashboardPath }, 'Open dashboard'))));
+    })) : !error && h(PortalEmpty, { className: 'empty' },
       h('h2', null, 'No uploads yet'),
       h('p', null, 'Your uploaded transcripts and their status will appear here.')));
 }

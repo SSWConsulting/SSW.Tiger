@@ -67,8 +67,12 @@ Requires Node.js 22 or later and access to the configured IdentityServer, Blob s
 
 ```sh
 npm ci --prefix portal
+npm run build:ui --prefix portal
+npm run build:css --prefix portal
 node --env-file=portal/.env portal/src/server.js --dev
 ```
+
+The shadcn/ui registry components in `src/ui` retain the upstream implementation. Apply TIGER-specific styles through `src/portalUi.js`, the component's props, and `src/styles/portal.css`. The `build:ui` command compiles the registry's TSX sources to shared ES modules for Next.js and the plain Node.js server. After adding or updating registry components, run `npm run build:ui --prefix portal` again. When editing utility classes or the theme during development, run `npm run build:css --prefix portal -- --watch` in a separate terminal.
 
 Use an HTTPS development reverse proxy whose origin matches `PORTAL_ORIGIN`, with its callback registered in IdentityServer. Cookies are Secure in every environment.
 

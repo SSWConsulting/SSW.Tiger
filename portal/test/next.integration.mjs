@@ -9,6 +9,7 @@ import { UserStore } from '../src/users.js';
 import { SessionStore } from '../src/storage.js';
 import { SubmissionStore } from '../src/submissionStore.js';
 import { createSubmissionPasswordReader } from '../src/submissionPasswords.js';
+import { sydneyParts } from '../src/dates.js';
 import passwordEncryption from '../../lib/keyVaultPasswords.js';
 import { memoryContainer, memoryUsers, serve } from './helpers.js';
 
@@ -34,6 +35,12 @@ test('production Next.js pages preserve access checks, report passthrough and pr
       return { contentType: 'text/html', readableStreamBody: Readable.from([reportBody]) };
     } }; },
   };
+  const meetingSecurity = { items: { query({ query }) {
+    assert.match(query, /^SELECT c\.projectName, c\.meetingId FROM c/);
+    return { async fetchAll() {
+      return { resources: [{ projectName: 'demo', meetingId: '2026-10-28-100000' }] };
+    } };
+  } } };
   const otherUser = await users.register({ sub: 'other', email: 'other@ssw.com.au', email_verified: true });
   const otherSession = await sessions.create('session', { issuer: config.issuer, user: otherUser,
     refreshToken: 'other-refresh', accessTokenExpiresAt: Date.now() + 3600000 }, 600);
@@ -83,7 +90,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
     });
     return { requestId: 'upload-1', status: 'accepted' };
   } };
-  const request = await serve(t, createHandler({ config, users, sessions, reports, transcriptUploads, submissions,
+  const request = await serve(t, createHandler({ config, users, sessions, reports, meetingSecurity, transcriptUploads, submissions,
     readSubmissionPassword, ...renderer }));
   for (const path of ['/', '/demo/', '/demo/index.html', '/_next/data/arbitrary/index.json']) {
     assert.equal((await request(path)).status, 302);
@@ -95,6 +102,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
     assert.match(response.headers.get('cache-control'), /private.*no-store/);
     const html = await response.text();
     assert.match(html, /Demo Project/);
+    assert.match(html, /aria-label="Password-protected report"/);
     assert.match(html, /&lt;Staff&gt;/);
     assert.match(html, /__NEXT_DATA__/);
     assert.doesNotMatch(html, /private-access-secret|private-refresh-secret|accessToken|refreshToken/);
@@ -109,6 +117,7 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal((await request(asset, { headers: { Host: 'evil.test' } })).status, 421);
   assert.equal(await (await request('/demo/2026-10-28-100000/', { headers })).text(), reportBody);
   assert.match(rootHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
+  assert.match(rootHtml, /aria-label="Contains password-protected reports"/);
   assert.match(rootHtml, /href="\/_portal\/submissions"[^>]*>My uploads/);
   assert.equal((await request('/_portal/submissions')).status, 302);
   assert.equal((await request('/api/v1/submissions')).status, 401);
@@ -117,7 +126,17 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   const uploadHtml = await uploadPage.text();
   assert.match(uploadHtml, /accept="\.vtt"/);
   assert.match(uploadHtml, /<h1>Upload transcript<\/h1>/);
+  const dateInput = uploadHtml.match(/<input[^>]*id="meetingDate"[^>]*>/)?.[0];
+  assert.match(dateInput, /type="date"/);
+  assert.match(dateInput, /data-slot="input"/);
+  assert.match(dateInput, /name="meetingDate"/);
+  assert.ok(dateInput.includes(`value="${sydneyParts().date}"`));
   assert.match(uploadHtml, /type="submit"[^>]*>Generate report</);
+  const portalCss = await request('/assets/portal.css');
+  assert.equal(portalCss.status, 200);
+  const styles = await portalCss.text();
+  assert.match(styles, /--primary:\s*#cc4141/i);
+  assert.match(styles, /\.bg-primary\{/);
   assert.equal((await request('/_portal/upload-transcript')).status, 302);
 
   const contentType = 'multipart/form-data; boundary=test-boundary';
@@ -149,6 +168,8 @@ test('production Next.js pages preserve access checks, report passthrough and pr
   assert.equal(history.status, 200);
   const historyHtml = await history.text();
   assert.match(historyHtml, /<h1>My uploads<\/h1>/);
+  assert.match(historyHtml, /<p class="submission-time-pending"><time dateTime="[^"]+">Submitted \d/);
+  assert.doesNotMatch(historyHtml, /Submitted …/);
   assert.match(historyHtml, /href="\/_portal\/upload-transcript"[^>]*>Generate report/);
   assert.match(historyHtml, /submission-upload-1.*Queued/);
   assert.doesNotMatch(historyHtml, /Private submission/);

@@ -1,14 +1,16 @@
 import { createElement as h, useRef, useState } from 'react';
-import { PortalLayout } from './components.js';
+import { PortalLayout, PortalBreadcrumb } from './components.js';
 import { sydneyParts } from './dates.js';
+import { MeetingDatePicker } from './meetingDatePicker.js';
+import { PortalButton, PortalCard, PortalInput, PortalLabel } from './portalUi.js';
 
-export function UploadPage({ user, submissionsEnabled }) {
+export function UploadPage({ user, submissionsEnabled, today = sydneyParts().date }) {
   const [result, setResult] = useState(null);
   const [pending, setPending] = useState(false);
   const [file, setFile] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [errors, setErrors] = useState({});
-  const [today] = useState(() => sydneyParts().date);
+  const [meetingDate, setMeetingDate] = useState(today);
   const fileInput = useRef(null);
   const chooseFile = useRef(null);
 
@@ -24,13 +26,12 @@ export function UploadPage({ user, submissionsEnabled }) {
     const form = event.currentTarget;
     const projectInput = form.elements.namedItem('projectName');
     const projectError = projectInput.value.trim() ? '' : 'Enter a project name.';
-    const dateInput = form.elements.namedItem('meetingDate');
-    const dateError = dateInput.validity.valid ? '' : 'Enter the meeting date. It cannot be in the future.';
+    const dateError = meetingDate && meetingDate <= today ? '' : 'Enter the meeting date. It cannot be in the future.';
     const fileError = file ? '' : 'Choose a .vtt file.';
     setResult(null);
     setErrors({ project: projectError, date: dateError, file: fileError });
     if (projectError || dateError || fileError) {
-      (projectError ? projectInput : dateError ? dateInput : chooseFile.current).focus();
+      (projectError ? projectInput : dateError ? form.querySelector('#meetingDate') : chooseFile.current).focus();
       return;
     }
 
@@ -56,7 +57,7 @@ export function UploadPage({ user, submissionsEnabled }) {
   }
 
   return h(PortalLayout, { user },
-    h('nav', { className: 'breadcrumb', 'aria-label': 'Breadcrumb' }, h('a', { href: '/' }, '← All projects')),
+    h(PortalBreadcrumb),
     h('div', { className: 'upload-layout' },
       h('div', { className: 'upload-intro' },
         h('p', { className: 'upload-intro-label' }, 'AI meeting analysis'),
@@ -69,7 +70,7 @@ export function UploadPage({ user, submissionsEnabled }) {
           'Decisions, action items, and risks surfaced automatically',
           'A multi-tab dashboard you can open in the Portal',
         ].map(point => h('li', { key: point }, h('span', { 'aria-hidden': true }, '✓'), point)))),
-      h('section', { className: 'panel upload-panel', 'aria-label': 'Transcript upload' },
+      h(PortalCard, { role: 'region', className: 'upload-panel', 'aria-label': 'Transcript upload' },
         result?.status === 'accepted'
           ? h('div', { className: 'upload-confirmation', role: 'status' },
             h('span', { className: 'upload-confirmation-icon', 'aria-hidden': true }, '✓'),
@@ -77,18 +78,18 @@ export function UploadPage({ user, submissionsEnabled }) {
             h('p', null, submissionsEnabled ? 'Track this upload and open the report from My uploads.'
               : 'When the report is ready, it will appear under its project in All projects.'),
             h('div', { className: 'upload-confirmation-actions' },
-              h('a', { className: 'button', href: submissionsEnabled
+              h(PortalButton, { asChild: true }, h('a', { href: submissionsEnabled
                 ? `/_portal/submissions#submission-${encodeURIComponent(result.requestId)}` : '/' },
-              submissionsEnabled ? 'View my uploads' : 'Browse projects'),
-              h('a', { className: 'secondary-button', href: '/_portal/upload-transcript' }, 'Generate another report')))
+              submissionsEnabled ? 'View my uploads' : 'Browse projects')),
+              h(PortalButton, { variant: 'outline', asChild: true }, h('a', { href: '/_portal/upload-transcript' }, 'Generate another report'))))
           : h('form', { action: '/api/v1/submissions', method: 'post', encType: 'multipart/form-data',
             noValidate: true, onSubmit: submit, 'aria-busy': pending },
             h('div', { className: 'upload-heading' },
               h('p', null, 'New request'),
               h('h1', null, 'Upload transcript')),
             h('div', { className: 'upload-field' },
-              h('label', { htmlFor: 'projectName' }, 'Project name', h('span', { 'aria-hidden': true }, ' *')),
-              h('input', { id: 'projectName', name: 'projectName', type: 'text', required: true, maxLength: 100,
+              h(PortalLabel, { htmlFor: 'projectName' }, 'Project name', h('span', { 'aria-hidden': true }, ' *')),
+              h(PortalInput, { id: 'projectName', name: 'projectName', type: 'text', required: true, maxLength: 100,
                 placeholder: 'e.g. Northwind', disabled: pending, 'aria-invalid': Boolean(errors.project),
                 'aria-describedby': errors.project ? 'project-name-error' : undefined,
                 onChange: event => {
@@ -98,16 +99,15 @@ export function UploadPage({ user, submissionsEnabled }) {
                 } }),
               errors.project && h('p', { id: 'project-name-error', className: 'upload-error', role: 'alert' }, errors.project)),
             h('div', { className: 'upload-field' },
-              h('label', { htmlFor: 'meetingDate' }, 'Meeting date', h('span', { 'aria-hidden': true }, ' *')),
-              h('input', { id: 'meetingDate', name: 'meetingDate', type: 'date', required: true, defaultValue: today, max: today,
-                disabled: pending, suppressHydrationWarning: true, 'aria-invalid': Boolean(errors.date),
-                'aria-describedby': errors.date ? 'meeting-date-error' : undefined,
-                onChange: event => {
-                  if (errors.date && event.currentTarget.validity.valid) setErrors(previous => ({ ...previous, date: '' }));
+              h(PortalLabel, { htmlFor: 'meetingDate' }, 'Meeting date', h('span', { 'aria-hidden': true }, ' *')),
+              h(MeetingDatePicker, { value: meetingDate, max: today, disabled: pending, error: errors.date,
+                onChange: value => {
+                  setMeetingDate(value);
+                  if (errors.date && value && value <= today) setErrors(previous => ({ ...previous, date: '' }));
                 } }),
               errors.date && h('p', { id: 'meeting-date-error', className: 'upload-error', role: 'alert' }, errors.date)),
             h('div', { className: 'upload-field' },
-              h('label', { htmlFor: 'transcriptFile' }, 'Transcript file', h('span', { 'aria-hidden': true }, ' *')),
+              h(PortalLabel, { htmlFor: 'transcriptFile' }, 'Transcript file', h('span', { 'aria-hidden': true }, ' *')),
               h('div', {
                 className: 'upload-dropzone', 'data-dragging': dragging, 'data-invalid': Boolean(errors.file),
                 onDragOver: event => {
@@ -124,17 +124,17 @@ export function UploadPage({ user, submissionsEnabled }) {
                   selectFile(event.dataTransfer.files[0]);
                 },
               },
-                h('input', { id: 'transcriptFile', ref: fileInput, name: 'file', type: 'file', accept: '.vtt',
+                h(PortalInput, { id: 'transcriptFile', ref: fileInput, name: 'file', type: 'file', accept: '.vtt',
                   hidden: true, required: true, disabled: pending, onChange: event => selectFile(event.currentTarget.files[0]) }),
                 h('span', { className: 'upload-file-icon', 'aria-hidden': true }, 'VTT'),
                 h('strong', null, file?.name || 'Drop your transcript here'),
                 h('p', { id: 'transcript-help' }, file ? `${(file.size / 1024).toFixed(1)} KB` : 'WebVTT (.vtt), up to 10 MB'),
-                h('button', { ref: chooseFile, className: 'upload-file-action', type: 'button', disabled: pending,
+                h(PortalButton, { ref: chooseFile, variant: 'outline', size: 'sm', className: 'mt-1 border-input bg-transparent text-foreground hover:bg-muted hover:text-foreground text-base font-medium', type: 'button', disabled: pending,
                   'aria-describedby': errors.file ? 'transcript-error transcript-help' : 'transcript-help',
                   onClick: () => fileInput.current.click() }, file ? 'Choose another file' : 'Choose file')),
               errors.file && h('p', { id: 'transcript-error', className: 'upload-error', role: 'alert' }, errors.file)),
             result?.error && h('p', { className: 'upload-error', role: 'alert' }, result.error),
             result?.signIn && h('p', { role: 'alert' }, 'Your session has expired. ',
               h('a', { href: '/auth/login?returnTo=%2F_portal%2Fupload-transcript' }, 'Sign in with SSW'), ' to submit again.'),
-            h('button', { className: 'button upload-submit', type: 'submit', disabled: pending }, pending ? 'Sending…' : 'Generate report')))));
+            h(PortalButton, { className: 'w-full', size: 'lg', type: 'submit', disabled: pending }, pending ? 'Sending…' : 'Generate report')))));
 }

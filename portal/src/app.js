@@ -3,11 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { isEmployee, safeReturnTo, reportName } from './config.js';
 import { listProjects } from './storage.js';
-import { escapeHtml, messagePage, projectPage, projectsPage, submissionsPage, uploadPage } from './views.js';
+import { messagePage, projectPage, projectsPage, submissionsPage, uploadPage } from './views.js';
 import { ReauthenticationRequired } from './auth.js';
 import { ApiAuthError } from './apiAuth.js';
 import { publicUser, UserAccessError } from './users.js';
 import { readTranscriptUpload, UploadError } from './transcriptUploads.js';
+import { sydneyParts } from './dates.js';
 
 // Match the absolute IdentityServer refresh grant lifetime; refreshing must not extend it indefinitely.
 const SESSION_SECONDS = 30 * 24 * 60 * 60;
@@ -48,7 +49,8 @@ async function formBody(req) {
   return new URLSearchParams(body);
 }
 
-export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, transcriptUploads, submissions, readSubmissionPassword, revision = 'development', logger = console, renderPage, serveAssets }) {
+export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, meetingSecurity, transcriptUploads, submissions, readSubmissionPassword, revision = 'development', logger = console, renderPage, serveAssets }) {
+  const securityOptions = { meetingSecurity, onSecurityError: () => logger.warn?.('Could not read report protection status') };
   const renewSession = async id => sessions.update(id, async session => {
     if (!validSession(session, config) || !session.refreshToken) throw new ReauthenticationRequired();
     if (session.accessTokenExpiresAt > Date.now() + 30000) return session;
@@ -111,7 +113,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (url.pathname === '/assets/portal.css' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
-        return res.end(await readFile(new URL('../public/portal.css', import.meta.url)));
+        return res.end(await readFile(new URL('../dist/portal.css', import.meta.url)));
       }
       if (url.pathname === '/assets/images/app-icon.svg' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
@@ -144,7 +146,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
             if (!await renewSession(jar[SESSION])) throw new ReauthenticationRequired();
             return redirect(res, '/');
           }
-          return html(res, 400, messagePage('Sign-in expired', 'This sign-in link has expired or has already been used. Please start again.', '<a class="button" href="/auth/login">Sign in with SSW</a>'));
+          return html(res, 400, messagePage('Sign-in expired', 'This sign-in link has expired or has already been used. Please start again.', { href: '/auth/login', label: 'Sign in with SSW' }));
         }
         const identity = await auth.finish(url, transaction);
         if (!isEmployee(identity.claims)) {
@@ -176,7 +178,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         }
         if (req.method === 'POST') {
           const form = await formBody(req);
-          if (req.headers.origin !== config.origin || !equal(form.get('csrf'), session?.csrf)) return html(res, 403, messagePage('Log out didn’t go through', 'This page was out of date, so your session was left unchanged. Log out again to finish.', '<a class="button" href="/auth/logout">Log out</a>', '403 · Request rejected'));
+          if (req.headers.origin !== config.origin || !equal(form.get('csrf'), session?.csrf)) return html(res, 403, messagePage('Log out didn’t go through', 'This page was out of date, so your session was left unchanged. Log out again to finish.', { href: '/auth/logout', label: 'Log out' }, '403 · Request rejected'));
         }
         await endSession(jar[SESSION]);
         let target = `${config.origin}/`;
@@ -223,7 +225,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (url.pathname === '/_portal/upload-transcript' && transcriptUploads) {
         const submissionsEnabled = Boolean(submissions);
-        if (renderPage) return await renderPage(req, res, { kind: 'upload', user, submissionsEnabled });
+        if (renderPage) return await renderPage(req, res, { kind: 'upload', user, submissionsEnabled, today: sydneyParts().date });
         return page(req, res, uploadPage(user, submissionsEnabled));
       }
       if (url.pathname === '/_portal/submissions' && submissions) {
@@ -237,7 +239,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         return page(req, res, submissionsPage(user, items, uploadEnabled));
       }
       if (url.pathname === '/' || url.pathname === '/index.html') {
-        const projects = await listProjects(reports, undefined, meetings);
+        const projects = await listProjects(reports, undefined, meetings, securityOptions);
         const uploadEnabled = Boolean(transcriptUploads);
         const submissionsEnabled = Boolean(submissions);
         if (renderPage) return await renderPage(req, res, { kind: 'projects', projects, user, uploadEnabled, submissionsEnabled });
@@ -251,7 +253,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       // Render project URLs through the Portal without reading legacy static index pages.
       if (/^[^/]+\/index\.html$/.test(name)) {
-        const [project] = await listProjects(reports, name.split('/')[0], meetings);
+        const [project] = await listProjects(reports, name.split('/')[0], meetings, securityOptions);
         if (!project) return html(res, 404, messagePage('Project not found', 'Return to All projects to find a meeting.'));
         if (renderPage) return await renderPage(req, res, { kind: 'project', project, user: session.user });
         return page(req, res, projectPage(project, session.user));
@@ -291,9 +293,9 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       const retryTarget = loginError
         ? `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(new URL(req.url, config.origin).searchParams.get('returnTo')))}`
         : '/auth/login';
-      const retry = target => `<a class="button" href="${escapeHtml(target)}">Try again</a>`;
+      const retry = href => ({ href, label: 'Try again' });
       const failure = notFound ? {
-        status: 404, title: 'Report not found', action: '<a class="button" href="/">Browse projects</a>', label: '404 · Report unavailable',
+        status: 404, title: 'Report not found', action: { href: '/', label: 'Browse projects' }, label: '404 · Report unavailable',
         message: 'This report may have moved or is no longer available. Browse your projects to find another meeting.',
       } : loginError ? {
         status: 503, title: 'Unable to sign in', action: retry(retryTarget), label: '503 · Service unavailable',

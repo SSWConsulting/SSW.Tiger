@@ -67,9 +67,9 @@ test('release package includes revision and runtime files without local secrets,
   for (const entry of ['src', 'pages', 'public', 'scripts', 'node_modules', 'test']) await mkdir(join(source, entry));
   await writeFile(join(source, 'scripts/build.mjs'), '// build');
   await writeFile(join(source, 'scripts/migrate-reports.js'), '// not part of runtime');
-  for (const entry of ['package.json', 'package-lock.json', 'next.config.mjs', '.env']) await writeFile(join(source, entry), '{}');
+  for (const entry of ['package.json', 'package-lock.json', 'next.config.mjs', 'jsconfig.json', '.env']) await writeFile(join(source, entry), '{}');
   await packageSource(output, revision, source);
-  assert.deepEqual((await readdir(output)).sort(), ['.deployment', '.npmrc', 'next.config.mjs', 'package-lock.json', 'package.json', 'pages', 'public', 'release.json', 'scripts', 'src']);
+  assert.deepEqual((await readdir(output)).sort(), ['.deployment', '.npmrc', 'jsconfig.json', 'next.config.mjs', 'package-lock.json', 'package.json', 'pages', 'public', 'release.json', 'scripts', 'src']);
   assert.deepEqual(await readdir(join(output, 'scripts')), ['build.mjs']);
   assert.equal(JSON.parse(await readFile(join(output, 'release.json'), 'utf8')).revision, revision);
   await assert.rejects(() => packageSource(output, 'bad', source));

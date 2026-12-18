@@ -21,13 +21,13 @@ export function uploadPage(user, submissionsEnabled) {
 }
 
 export function submissionsPage(user, items, uploadEnabled) {
-  return reactPage('My uploads', createElement(SubmissionsPage, { user, items, uploadEnabled }));
+  return reactPage('My uploads', createElement(SubmissionsPage, { user, items, uploadEnabled, useBrowserTimeZone: false }));
 }
 
 export function projectPage(project, user) {
   return reactPage(project.displayName, createElement(ProjectPage, { project, user }));
 }
 
-export function messagePage(title, message, action = '', status = '') {
+export function messagePage(title, message, action = null, status = '') {
   return reactPage(title, createElement(MessagePage, { title, message, action, status }));
 }
