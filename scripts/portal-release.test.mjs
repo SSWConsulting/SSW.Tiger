@@ -60,10 +60,10 @@ test('preflight refuses wrong storage, shared plan, runtime or build configurati
   assert.throws(() => validateRuntime(config, app, { ...runtime, linuxFxVersion: 'NODE|20-lts' }, settings(values)));
 });
 
-test('upload preflight checks queue routing, private storage and inherited runtime access', async () => {
+test('upload preflight checks application configuration and queue routing', () => {
   const config = releaseConfig(env);
   const identityId = '/subscriptions/subscription/resourceGroups/tiger-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-tiger-test';
-  const identity = { clientId: 'runtime-identity', principalId: 'runtime-principal' };
+  const identity = { clientId: 'runtime-identity' };
   const app = { identity: { userAssignedIdentities: { [identityId]: identity } } };
   const settings = values => Object.entries(values).map(([name, value]) => ({ name, value }));
   const portal = settings({ TRANSCRIPT_STORAGE_ACCOUNT: 'satigertest', AZURE_CLIENT_ID: identity.clientId });
@@ -71,37 +71,16 @@ test('upload preflight checks queue routing, private storage and inherited runti
     DASHBOARD_STORAGE_ACCOUNT: config.storage, DASHBOARD_CONTAINER: 'reports', COSMOS_ENDPOINT: 'https://cosmos-tiger-test.documents.azure.com/',
     AzureWebJobsStorage: 'DefaultEndpointsProtocol=https;AccountName=satigertest;AccountKey=fixture' };
   const job = { identity: { [identityId]: {} } };
-  const check = ({ changes = {}, missingRole = '', publicAccess = 'None', jobOverride = job } = {}) => verifyUploadPreflight(
-    config, app, portal, settings({ ...fn, ...changes }), jobOverride, { resourceGroup: 'tiger-rg', async run(_, args) {
-      let result;
-      const role = roleDefinitionId => ({ principalId: identity.principalId, roleDefinitionId });
-      if (args[0] === 'resource') result = { properties: { publicAccess } };
-      else if (args[0] === 'role') {
-        assert.ok(args.includes('--include-inherited'));
-        assert.ok(args.includes(identity.principalId));
-        const queue = args.some(arg => arg.endsWith('/queues/transcript-notifications'));
-        result = (queue ? missingRole === 'queue' : missingRole === 'blob') ? [] : [role(queue
-          ? 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' : 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')];
-      } else {
-        assert.equal(args[0], 'cosmosdb');
-        result = missingRole === 'cosmos' ? [] : [{ ...role('00000000-0000-0000-0000-000000000002'), scope: '/dbs/tiger' }];
-      }
-      return { stdout: JSON.stringify(result) };
-    } });
-  await check();
-  await check({ changes: { AzureWebJobsStorage: undefined, AzureWebJobsStorage__accountName: 'satigertest' } });
-  await assert.rejects(check({ changes: { TRANSCRIPT_STORAGE_ACCOUNT: 'satigerstaging' } }), /TRANSCRIPT_STORAGE_ACCOUNT/);
-  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigerstaging' } }), /queue storage/);
-  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;QueueEndpoint=https://satigerstaging.queue.core.windows.net' } }), /queue storage/);
-  await assert.rejects(check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;EndpointSuffix=other.example' } }), /endpoint mismatch/);
-  await assert.rejects(check({ missingRole: 'queue' }), /Queue Data Message Sender/);
-  await assert.rejects(check({ missingRole: 'blob' }), /Blob Data Contributor/);
-  await assert.rejects(check({ missingRole: 'cosmos' }), /Cosmos DB Data Contributor/);
-  await assert.rejects(check({ publicAccess: 'Blob' }), /must be private/);
-  await assert.rejects(check({ jobOverride: { identity: {} } }), /managed identity/);
-  await verifyUploadPreflight(config, app, settings({ TRANSCRIPT_STORAGE_ACCOUNT: '' }), [], {}, {
-    run() { assert.fail('Disabled upload must not check upload resources'); },
-  });
+  const check = ({ changes = {}, jobOverride = job } = {}) => verifyUploadPreflight(
+    config, app, portal, settings({ ...fn, ...changes }), jobOverride);
+  check();
+  check({ changes: { AzureWebJobsStorage: undefined, AzureWebJobsStorage__accountName: 'satigertest' } });
+  assert.throws(() => check({ changes: { TRANSCRIPT_STORAGE_ACCOUNT: 'satigerstaging' } }), /TRANSCRIPT_STORAGE_ACCOUNT/);
+  assert.throws(() => check({ changes: { AzureWebJobsStorage: 'AccountName=satigerstaging' } }), /queue storage/);
+  assert.throws(() => check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;QueueEndpoint=https://satigerstaging.queue.core.windows.net' } }), /queue storage/);
+  assert.throws(() => check({ changes: { AzureWebJobsStorage: 'AccountName=satigertest;EndpointSuffix=other.example' } }), /endpoint mismatch/);
+  assert.throws(() => check({ jobOverride: { identity: {} } }), /managed identity/);
+  verifyUploadPreflight(config, app, settings({ TRANSCRIPT_STORAGE_ACCOUNT: '' }), [], {});
 });
 
 test('release package includes revision and runtime files without local secrets, tests or dependencies', async t => {

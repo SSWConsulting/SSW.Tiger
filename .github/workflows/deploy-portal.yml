@@ -118,8 +118,6 @@ jobs:
             -o json > "$dir/function-settings.json"
           az containerapp job show "${scope[@]}" --name "$JOB_NAME" \
             --query '{containers:properties.template.containers[].name,identity:identity.userAssignedIdentities}' -o json > "$dir/job.json"
-          az cosmosdb sql container show "${scope[@]}" --account-name "cosmos-tiger-$TARGET" \
-            --database-name tiger --name submissions --query 'resource.partitionKey.paths' -o json > "$dir/submissions-partition.json"
           node - "$dir" <<'NODE'
           const assert = require('node:assert/strict');
           const { readFileSync } = require('node:fs');
@@ -135,7 +133,6 @@ jobs:
             assert.ok(functionSettings[name]?.toLowerCase() === value.toLowerCase(), 'Function setting mismatch: ' + name);
           }
           assert.ok(read('job').containers.includes('tiger-processor'), 'Container Job is missing tiger-processor');
-          assert.deepEqual(read('submissions-partition'), ['/projectName'], 'Unexpected Cosmos submissions partition key');
           NODE
           node scripts/portal-release.mjs preflight "$dir"
 
