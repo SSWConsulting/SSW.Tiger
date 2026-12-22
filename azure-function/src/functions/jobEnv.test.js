@@ -56,6 +56,14 @@ describe("buildJobEnv", () => {
     assert.deepEqual(names.filter((n) => n.startsWith("TRANSCRIPT_HUB")), []);
   });
 
+  it("forwards Graph and notification credentials for Teams jobs", () => {
+    const byName = Object.fromEntries(buildJobEnv({ ...args, env: {} }).map((e) => [e.name, e.secretRef]));
+    assert.equal(byName.GRAPH_CLIENT_ID, "graph-client-id");
+    assert.equal(byName.GRAPH_CLIENT_SECRET, "graph-client-secret");
+    assert.equal(byName.GRAPH_TENANT_ID, "graph-tenant-id");
+    assert.equal(byName.LOGIC_APP_URL, "logic-app-url");
+  });
+
   it("defaults to the Portal reports container and forwards explicit configuration", () => {
     const container = (env) => buildJobEnv({ ...args, env }).find(({ name }) => name === "DASHBOARD_CONTAINER").value;
     assert.equal(container({}), "reports");
@@ -93,5 +101,24 @@ describe("buildJobEnv", () => {
       on.find((e) => e.name === "MEETING_SUBJECT_OVERRIDE").value,
       "SSW Design - Sprint Review",
     );
+  });
+
+  it("passes uploaded Blob details and keeps private report publication", () => {
+    const built = buildJobEnv({
+      upload: {
+        source: { storageAccount: "satigertest", blobName: "submissions/id/file.vtt", fileName: "file.vtt" },
+        project: { slug: "demo", displayName: "Demo" },
+      },
+      env: { DASHBOARD_CONTAINER: "reports", TRANSCRIPT_HUB_REPO: "o/r" },
+    });
+    const byName = Object.fromEntries(built.map(({ name, value }) => [name, value]));
+    assert.equal(byName.TRANSCRIPT_SOURCE_TYPE, "uploadedTranscript");
+    assert.equal(byName.TRANSCRIPT_STORAGE_ACCOUNT, "satigertest");
+    assert.equal(byName.TRANSCRIPT_BLOB_NAME, "submissions/id/file.vtt");
+    assert.equal(byName.UPLOAD_FILENAME, "file.vtt");
+    assert.equal(byName.UPLOAD_PROJECT_NAME, "Demo");
+    assert.equal(byName.UPLOAD_PROJECT_SLUG, "demo");
+    assert.equal(byName.DASHBOARD_CONTAINER, "reports");
+    assert.ok(!built.some(({ name }) => name.startsWith("GRAPH_") || name === "LOGIC_APP_URL" || name.startsWith("TRANSCRIPT_HUB")));
   });
 });

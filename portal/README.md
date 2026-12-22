@@ -42,12 +42,20 @@ Use `.env.example` as the configuration reference. Keep local `.env` files untra
 | `PORTAL_ORIGIN` | Canonical HTTPS origin, matching the IdentityServer callback registration |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_API_AUDIENCE` | IdentityServer issuer, public client and API audience |
 | `DASHBOARD_STORAGE_ACCOUNT`, `DASHBOARD_CONTAINER` | Report storage account and private report container (`reports`) |
+| `TRANSCRIPT_STORAGE_ACCOUNT` | Function runtime storage account for .vtt uploads. Leave empty to hide the upload entry point. |
 | `PORTAL_SESSION_CONTAINER` | Private session container (`portal-sessions`) |
 | `COSMOS_ENDPOINT`, `COSMOS_DATABASE`, `PORTAL_USER_CONTAINER` | Cosmos account, database and users container |
+| `KEY_VAULT_URL` | The processor's environment Key Vault URL, used to decrypt report passwords for submitters |
 | `PORTAL_LEGACY_HOSTS` | Legacy hosts redirected to the canonical origin, preserving path and query |
 | `PORT` | HTTP listener port |
 
 Azure data access uses managed identity in hosting and `DefaultAzureCredential` for local development. The runtime identity needs read access to reports and meeting metadata, and write access to sessions and users.
+
+To enable uploads, provision the Cosmos `submissions` container with `infra/main.bicep` before deploying the Portal, queue Function and processor image. The runtime identities need read and write access to that container. Apply `manageTranscriptUploadRoles=true` using an identity permitted to assign roles, or verify the shared runtime identity already has Blob Data Contributor on `transcript-submissions` and Queue Data Message Sender on `transcript-notifications`. Set `transcriptStorageAccountName` to the Function runtime account and configure the Job to publish to the private report container.
+
+Signed-in users can submit WebVTT files up to 10 MB with the meeting date and track them in **My uploads**. The view only returns records owned by the current Portal user and links to the report once the Job has published it. A submission with an unconfirmed queue or Job outcome stays visible as **Status unavailable** and can recover when the Job updates the record or the Portal finds its published report. Historical Static Web Apps submissions use a different owner identity and require a verified mapping before they can appear here.
+
+For a completed protected upload, **My uploads** shows the uploader the current report password. The Portal reads the encrypted record from `meetingSecurity` and decrypts it using the versioned Key Vault secret. The shared runtime identity needs permission to read both. Configure `KEY_VAULT_URL` on existing Portal apps before the first release with password display. If the password is unavailable, the page keeps the report link and asks the uploader to contact the TIGER owner. Operators can retrieve the password with `npm run tiger:security -- show --project <slug> --meeting-id <id>`.
 
 New reports are stored in the private `reports` container and linked through the Portal origin configured by `DASHBOARD_BASE_URL`. The authenticated Portal generates project and meeting lists on request. For historical `$web` reports, `scripts/migrate-reports.js` provides copy, verification and manifest-based cleanup. Historical report redirects are managed separately. To manage a password on a historical `$web` copy, explicitly set `DASHBOARD_CONTAINER=$web` for the security command.
 
@@ -59,8 +67,12 @@ Requires Node.js 22 or later and access to the configured IdentityServer, Blob s
 
 ```sh
 npm ci --prefix portal
+npm run build:ui --prefix portal
+npm run build:css --prefix portal
 node --env-file=portal/.env portal/src/server.js --dev
 ```
+
+The shadcn/ui registry components in `src/ui` retain the upstream implementation. Apply TIGER-specific styles through `src/portalUi.js`, the component's props, and `src/styles/portal.css`. The `build:ui` command compiles the registry's TSX sources to shared ES modules for Next.js and the plain Node.js server. After adding or updating registry components, run `npm run build:ui --prefix portal` again. When editing utility classes or the theme during development, run `npm run build:css --prefix portal -- --watch` in a separate terminal.
 
 Use an HTTPS development reverse proxy whose origin matches `PORTAL_ORIGIN`, with its callback registered in IdentityServer. Cookies are Secure in every environment.
 

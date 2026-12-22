@@ -100,6 +100,7 @@ export function infrastructureParameters(config) {
     portalOrigin: config.origin, legacyHosts: config.legacyHosts,
     identityServerIssuer: config.issuer, oidcClientId: 'ssw-tiger-portal', apiAudience: 'tiger',
     cosmosAccountName: config.cosmos, dashboardStorageAccountName: config.storage,
+    ...(config.target === 'test' ? { transcriptStorageAccountName: 'satigertest' } : {}),
     dashboardContainer: 'reports', managedIdentityName: `id-tiger-${config.target}`,
     sharedPlanName: config.plan, sharedPlanResourceGroup: config.planResourceGroup,
     manageRoleAssignments: config.manageRoles, bindCustomDomains: false,
@@ -128,16 +129,72 @@ export function validateRuntime(config, app, runtime, settings) {
   // Report setting names only; never print credentials from application settings.
   for (const [key, value] of Object.entries(expected)) assert.ok(values[key] === value, `App setting mismatch: ${key}`);
   assert.ok(new URL(values.COSMOS_ENDPOINT).origin === `https://${config.cosmos}.documents.azure.com`, 'App setting mismatch: COSMOS_ENDPOINT');
+  const vaultUrl = `https://kv-tiger-${config.target}.vault.azure.net`;
+  assert.ok([vaultUrl, `${vaultUrl}/`].includes(values.KEY_VAULT_URL), 'App setting mismatch: KEY_VAULT_URL');
+  const uploadAccount = values.TRANSCRIPT_STORAGE_ACCOUNT || '';
+  assert.ok((config.target === 'staging' && !uploadAccount) || uploadAccount === `satiger${config.target}`,
+    'App setting mismatch: TRANSCRIPT_STORAGE_ACCOUNT');
   assert.ok(values.SCM_DO_BUILD_DURING_DEPLOYMENT?.toLowerCase() === 'true', 'Remote dependency build must be enabled');
   assert.ok(!values.WEBSITE_RUN_FROM_PACKAGE || values.WEBSITE_RUN_FROM_PACKAGE === '0', 'Run-from-package conflicts with remote build');
   assert.ok(!values.OIDC_CLIENT_SECRET, 'Portal uses a public PKCE client');
+}
+
+export async function verifyUploadPreflight(config, app, settings, functionSettings, job, {
+  resourceGroup, cli = process.env.AZURE_CLI_PATH || 'az', run = execute,
+} = {}) {
+  const portal = Object.fromEntries(settings.map(({ name, value }) => [name, value]));
+  const account = portal.TRANSCRIPT_STORAGE_ACCOUNT;
+  if (!account) return;
+  const fn = Object.fromEntries(functionSettings.map(({ name, value }) => [name, value]));
+  assert.ok(fn.TRANSCRIPT_STORAGE_ACCOUNT === account, 'Function setting mismatch: TRANSCRIPT_STORAGE_ACCOUNT');
+  const connection = fn.AzureWebJobsStorage;
+  const queueUri = connection ? /(?:^|;)QueueEndpoint=([^;]+)/i.exec(connection)?.[1] : fn.AzureWebJobsStorage__queueServiceUri;
+  const queueAccount = connection ? /(?:^|;)AccountName=([^;]+)/i.exec(connection)?.[1] : fn.AzureWebJobsStorage__accountName;
+  const expectedQueueUri = `https://${account}.queue.core.windows.net`;
+  assert.ok(queueUri ? [expectedQueueUri, `${expectedQueueUri}/`].includes(queueUri) && (!queueAccount || queueAccount === account)
+    : queueAccount === account, 'Function queue storage does not match TRANSCRIPT_STORAGE_ACCOUNT');
+  if (connection && !queueUri) {
+    const suffix = /(?:^|;)EndpointSuffix=([^;]+)/i.exec(connection)?.[1] || 'core.windows.net';
+    const protocol = /(?:^|;)DefaultEndpointsProtocol=([^;]+)/i.exec(connection)?.[1] || 'https';
+    assert.ok(suffix === 'core.windows.net' && protocol === 'https', 'Function queue storage endpoint mismatch');
+  }
+  assert.ok(fn.DASHBOARD_STORAGE_ACCOUNT === config.storage && fn.DASHBOARD_CONTAINER === 'reports', 'Function report storage does not match Portal');
+  assert.ok(fn.COSMOS_ENDPOINT && new URL(fn.COSMOS_ENDPOINT).origin === `https://${config.cosmos}.documents.azure.com`, 'Function Cosmos account does not match Portal');
+  const [identityId, identity] = Object.entries(app.identity?.userAssignedIdentities || {}).find(([, value]) => value.clientId === portal.AZURE_CLIENT_ID) || [];
+  assert.ok(identity?.principalId && fn.AZURE_CLIENT_ID === identity.clientId &&
+    Object.keys(job.identity || {}).some(id => id.toLowerCase() === identityId.toLowerCase()), 'Upload runtime managed identity mismatch');
+
+  const storageId = `/subscriptions/${config.subscription}/resourceGroups/${resourceGroup}/providers/Microsoft.Storage/storageAccounts/${account}`;
+  const blobScope = `${storageId}/blobServices/default/containers/transcript-submissions`;
+  const queueScope = `${storageId}/queueServices/default/queues/transcript-notifications`;
+  const readAzure = async args => JSON.parse((await run(cli, [...args, '--subscription', config.subscription, '-o', 'json'])).stdout);
+  const roleAssignments = scope => readAzure(['role', 'assignment', 'list', '--scope', scope, '--include-inherited',
+    '--assignee-object-id', identity.principalId, '--fill-principal-name', 'false', '--fill-role-definition-name', 'false']);
+  const [blob, , blobRoles, queueRoles, cosmosRoles] = await Promise.all([
+    readAzure(['resource', 'show', '--ids', blobScope, '--api-version', '2023-05-01']),
+    readAzure(['resource', 'show', '--ids', queueScope, '--api-version', '2023-05-01']),
+    roleAssignments(blobScope), roleAssignments(queueScope),
+    readAzure(['cosmosdb', 'sql', 'role', 'assignment', 'list', '--account-name', config.cosmos, '--resource-group', resourceGroup]),
+  ]);
+  assert.ok(!blob.properties?.publicAccess || blob.properties.publicAccess === 'None', 'Transcript Blob container must be private');
+  const hasRole = (roles, ids) => roles.some(role => !role.condition &&
+    role.principalId?.toLowerCase() === identity.principalId.toLowerCase() && ids.includes(role.roleDefinitionId?.split('/').pop()?.toLowerCase()));
+  assert.ok(hasRole(blobRoles, ['ba92f5b4-2d11-453d-a403-e96b0029c9fe', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b']),
+    'Could not verify Storage Blob Data Contributor access to transcript-submissions');
+  assert.ok(hasRole(queueRoles, ['c6a89b2d-59bc-44d0-9896-0f6e12d7b80a', '974c5e8b-45b9-4653-ba55-5f855dd0fb88']),
+    'Could not verify Storage Queue Data Message Sender access to transcript-notifications');
+  const cosmosId = `/subscriptions/${config.subscription}/resourceGroups/${resourceGroup}/providers/Microsoft.DocumentDB/databaseAccounts/${config.cosmos}`.toLowerCase();
+  const submissionScope = `${cosmosId}/dbs/tiger/colls/submissions`;
+  const validCosmosScopes = [cosmosId, `${cosmosId}/dbs/tiger`, submissionScope, '/', '/dbs/tiger', '/dbs/tiger/colls/submissions'];
+  assert.ok(hasRole(cosmosRoles.filter(role => validCosmosScopes.includes(role.scope?.toLowerCase())), ['00000000-0000-0000-0000-000000000002']),
+    'Could not verify Cosmos DB Data Contributor access to submissions');
 }
 
 export async function packageSource(directory, revision, source = 'portal') {
   assert.match(revision || '', /^[a-f0-9]{40}$/, 'A full commit SHA is required');
   await mkdir(directory, { recursive: true });
   // Package runtime files only, excluding local secrets, tests, and node_modules.
-  for (const entry of ['src', 'pages', 'public', 'next.config.mjs', 'package.json', 'package-lock.json']) {
+  for (const entry of ['src', 'pages', 'public', 'next.config.mjs', 'jsconfig.json', 'package.json', 'package-lock.json']) {
     await cp(resolve(source, entry), resolve(directory, entry), { recursive: true });
   }
   await mkdir(resolve(directory, 'scripts'), { recursive: true });
@@ -169,6 +226,9 @@ async function main() {
     const [app, runtime, settings] = await Promise.all(['app', 'runtime', 'settings'].map(async name =>
       JSON.parse(await readFile(resolve(destination, `portal-${name}.json`), 'utf8'))));
     validateRuntime(config, app, runtime, settings);
+    const [functionSettings, job] = await Promise.all(['function-settings', 'job'].map(async name =>
+      JSON.parse(await readFile(resolve(destination, `${name}.json`), 'utf8'))));
+    await verifyUploadPreflight(config, app, settings, functionSettings, job, { resourceGroup: process.env.TIGER_RESOURCE_GROUP });
     console.log('Portal target, runtime, managed identity and environment settings verified.');
   } else throw new Error('Unknown Portal release command');
 }

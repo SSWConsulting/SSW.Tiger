@@ -19,17 +19,27 @@ export function loadConfig(env = process.env) {
   if (cosmosEndpoint.protocol !== 'https:' || cosmosEndpoint.username || cosmosEndpoint.password || cosmosEndpoint.pathname !== '/' || cosmosEndpoint.search || cosmosEndpoint.hash) {
     throw new Error('COSMOS_ENDPOINT must be an HTTPS origin');
   }
+  if (env.TRANSCRIPT_STORAGE_ACCOUNT && !/^[a-z0-9]{3,24}$/.test(env.TRANSCRIPT_STORAGE_ACCOUNT)) {
+    throw new Error('TRANSCRIPT_STORAGE_ACCOUNT must be an Azure storage account name');
+  }
+  const keyVault = env.KEY_VAULT_URL && new URL(env.KEY_VAULT_URL);
+  if (keyVault && (keyVault.protocol !== 'https:' || keyVault.username || keyVault.password || keyVault.pathname !== '/' || keyVault.search || keyVault.hash)) {
+    throw new Error('KEY_VAULT_URL must be an HTTPS origin');
+  }
   return {
     origin: origin.origin, host: origin.host, issuer: issuer.href.replace(/\/$/, ''),
     clientId: env.OIDC_CLIENT_ID, apiAudience, apiScope: TIGER_API_SCOPE,
     redirectUri: `${origin.origin}/auth/callback`,
     legacyHosts: new Set((env.PORTAL_LEGACY_HOSTS || 'dashboards.sswtiger.com').split(',').map(v => v.trim().toLowerCase()).filter(Boolean)),
     account: env.DASHBOARD_STORAGE_ACCOUNT, container,
+    transcriptStorageAccount: env.TRANSCRIPT_STORAGE_ACCOUNT,
     sessionContainer: env.PORTAL_SESSION_CONTAINER || 'portal-sessions',
     cosmosEndpoint: cosmosEndpoint.href,
     cosmosDatabase: env.COSMOS_DATABASE || 'tiger',
     userContainer: env.PORTAL_USER_CONTAINER || 'users',
     meetingContainer: env.COSMOS_CONTAINER || 'meetings',
+    meetingSecurityContainer: env.COSMOS_MEETING_SECURITY_CONTAINER || 'meetingSecurity',
+    keyVaultUrl: keyVault?.origin,
     port: Number(env.PORT || 8080),
   };
 }

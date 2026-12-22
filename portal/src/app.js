@@ -3,10 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { isEmployee, safeReturnTo, reportName } from './config.js';
 import { listProjects } from './storage.js';
-import { escapeHtml, messagePage, projectPage, projectsPage } from './views.js';
+import { messagePage, projectPage, projectsPage, submissionsPage, uploadPage } from './views.js';
 import { ReauthenticationRequired } from './auth.js';
 import { ApiAuthError } from './apiAuth.js';
 import { publicUser, UserAccessError } from './users.js';
+import { readTranscriptUpload, UploadError } from './transcriptUploads.js';
+import { sydneyParts } from './dates.js';
 
 // Match the absolute IdentityServer refresh grant lifetime; refreshing must not extend it indefinitely.
 const SESSION_SECONDS = 30 * 24 * 60 * 60;
@@ -47,7 +49,8 @@ async function formBody(req) {
   return new URLSearchParams(body);
 }
 
-export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, revision = 'development', logger = console, renderPage, serveAssets }) {
+export function createHandler({ config, auth, apiAuth, reports, sessions, users, meetings, meetingSecurity, transcriptUploads, submissions, readSubmissionPassword, revision = 'development', logger = console, renderPage, serveAssets }) {
+  const securityOptions = { meetingSecurity, onSecurityError: () => logger.warn?.('Could not read report protection status') };
   const renewSession = async id => sessions.update(id, async session => {
     if (!validSession(session, config) || !session.refreshToken) throw new ReauthenticationRequired();
     if (session.accessTokenExpiresAt > Date.now() + 30000) return session;
@@ -66,6 +69,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
     return session;
   };
   return async (req, res) => {
+    let jsonResponse = req.url?.startsWith('/api/');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
@@ -82,6 +86,12 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (host !== config.host) return html(res, 421, messagePage('Unknown host', 'Use the configured TIGER Portal address.'));
       const url = new URL(req.url, config.origin);
+      if (['GET', 'HEAD'].includes(req.method)) {
+        if (url.pathname === '/_portal/submissions' && submissions) return redirect(res, `/submissions${url.search}`, 308);
+        if (url.pathname === '/_portal/upload-transcript' && transcriptUploads) return redirect(res, `/upload-transcript${url.search}`, 308);
+      }
+      const submissionsPageRefresh = url.pathname === '/submissions' && req.headers.accept === 'application/json';
+      jsonResponse ||= submissionsPageRefresh;
       if (serveAssets && url.pathname.startsWith('/_next/static/') && ['GET', 'HEAD'].includes(req.method)) {
         // Hand Next.js the normalized path that was checked, not raw dot segments that could resolve elsewhere.
         req.url = url.pathname + url.search;
@@ -107,7 +117,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       if (url.pathname === '/assets/portal.css' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
-        return res.end(await readFile(new URL('../public/portal.css', import.meta.url)));
+        return res.end(await readFile(new URL('../dist/portal.css', import.meta.url)));
       }
       if (url.pathname === '/assets/images/app-icon.svg' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
@@ -140,7 +150,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
             if (!await renewSession(jar[SESSION])) throw new ReauthenticationRequired();
             return redirect(res, '/');
           }
-          return html(res, 400, messagePage('Sign-in expired', 'This sign-in link has expired or has already been used. Please start again.', '<a class="button" href="/auth/login">Sign in with SSW</a>'));
+          return html(res, 400, messagePage('Sign-in expired', 'This sign-in link has expired or has already been used. Please start again.', { href: '/auth/login', label: 'Sign in with SSW' }));
         }
         const identity = await auth.finish(url, transaction);
         if (!isEmployee(identity.claims)) {
@@ -172,7 +182,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         }
         if (req.method === 'POST') {
           const form = await formBody(req);
-          if (req.headers.origin !== config.origin || !equal(form.get('csrf'), session?.csrf)) return html(res, 403, messagePage('Log out didn’t go through', 'This page was out of date, so your session was left unchanged. Log out again to finish.', '<a class="button" href="/auth/logout">Log out</a>', '403 · Request rejected'));
+          if (req.headers.origin !== config.origin || !equal(form.get('csrf'), session?.csrf)) return html(res, 403, messagePage('Log out didn’t go through', 'This page was out of date, so your session was left unchanged. Log out again to finish.', { href: '/auth/logout', label: 'Log out' }, '403 · Request rejected'));
         }
         await endSession(jar[SESSION]);
         let target = `${config.origin}/`;
@@ -182,7 +192,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         return redirect(res, target, req.method === 'POST' ? 303 : 302);
       }
       if (!validSession(session, config)) {
-        if (url.pathname.startsWith('/api/')) {
+        if (jsonResponse || url.pathname.startsWith('/api/')) {
           res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{"error":"sign_in_required"}');
         }
         return redirect(res, `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(req.url))}`);
@@ -191,16 +201,57 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       session = await renewSession(jar[SESSION]);
       if (!session) throw new ReauthenticationRequired();
       session.user = user;
+      if (url.pathname === '/api/v1/submissions') {
+        if (req.method === 'GET' && submissions) {
+          return json(res, 200, { submissions: await submissions.listByUser(user.id, {
+            onRecoveryError: () => logger.warn?.('Could not recover a published submission'),
+          }) });
+        }
+        if (!transcriptUploads) return json(res, 404, { error: 'not_found' });
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', submissions ? 'GET, POST' : 'POST');
+          return json(res, 405, { error: 'method_not_allowed' });
+        }
+        if (req.headers.origin !== config.origin) return json(res, 403, { error: 'invalid_origin' });
+        try {
+          const result = await transcriptUploads.submit(await readTranscriptUpload(req), user);
+          return json(res, 202, result);
+        } catch (error) {
+          if (error instanceof UploadError) return json(res, error.status, { error: { message: error.message } });
+          logger.error('Portal transcript submission failed', errorDetails(error));
+          const destination = submissions ? 'My uploads' : 'All projects';
+          return json(res, 503, { error: { message: `The upload could not be confirmed. Check ${destination} before trying again.` } });
+        }
+      }
       if (!['GET', 'HEAD'].includes(req.method)) {
         res.setHeader('Allow', 'GET, HEAD'); return html(res, 405, messagePage('Method not allowed', 'This page only supports reading reports.'));
       }
       if (url.pathname === '/api/me') {
         return json(res, 200, session.user);
       }
+      // Match only the exact page paths so projects with the same names retain their directory URLs.
+      if (url.pathname === '/upload-transcript' && transcriptUploads) {
+        const submissionsEnabled = Boolean(submissions);
+        if (renderPage) return await renderPage(req, res, { kind: 'upload', user, submissionsEnabled, today: sydneyParts().date });
+        return page(req, res, uploadPage(user, submissionsEnabled));
+      }
+      if (url.pathname === '/submissions' && submissions) {
+        const items = await submissions.listByUser(user.id, {
+          readPassword: req.method === 'GET' ? readSubmissionPassword : undefined,
+          onPasswordError: () => logger.warn?.('Could not read a submission report password'),
+          onRecoveryError: () => logger.warn?.('Could not recover a published submission'),
+        });
+        if (submissionsPageRefresh && req.method === 'GET') return json(res, 200, { submissions: items });
+        const uploadEnabled = Boolean(transcriptUploads);
+        if (renderPage) return await renderPage(req, res, { kind: 'submissions', user, items, uploadEnabled });
+        return page(req, res, submissionsPage(user, items, uploadEnabled));
+      }
       if (url.pathname === '/' || url.pathname === '/index.html') {
-        const projects = await listProjects(reports, undefined, meetings);
-        if (renderPage) return await renderPage(req, res, { kind: 'projects', projects, user: session.user });
-        return page(req, res, projectsPage(projects, session.user));
+        const projects = await listProjects(reports, undefined, meetings, securityOptions);
+        const uploadEnabled = Boolean(transcriptUploads);
+        const submissionsEnabled = Boolean(submissions);
+        if (renderPage) return await renderPage(req, res, { kind: 'projects', projects, user, uploadEnabled, submissionsEnabled });
+        return page(req, res, projectsPage(projects, user, uploadEnabled, submissionsEnabled));
       }
       const name = reportName(url.pathname);
       if (!name) return html(res, 404, messagePage('Report not found', 'Return to All projects to find a meeting.'));
@@ -210,7 +261,7 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       }
       // Render project URLs through the Portal without reading legacy static index pages.
       if (/^[^/]+\/index\.html$/.test(name)) {
-        const [project] = await listProjects(reports, name.split('/')[0], meetings);
+        const [project] = await listProjects(reports, name.split('/')[0], meetings, securityOptions);
         if (!project) return html(res, 404, messagePage('Project not found', 'Return to All projects to find a meeting.'));
         if (renderPage) return await renderPage(req, res, { kind: 'project', project, user: session.user });
         return page(req, res, projectPage(project, session.user));
@@ -231,11 +282,11 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
         try { await endSession(cookies(req)[SESSION]); }
         catch (cleanupError) { logger.error('Portal session cleanup failed', errorDetails(cleanupError)); }
         res.setHeader('Set-Cookie', cookie(SESSION, '', 0));
-        if (req.url?.startsWith('/api/')) return json(res, 401, { error: 'sign_in_required' });
+        if (jsonResponse) return json(res, 401, { error: 'sign_in_required' });
         return redirect(res, `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(req.url))}`);
       }
       if (error instanceof UserAccessError) {
-        if (req.url?.startsWith('/api/')) return json(res, 403, { error: error.message });
+        if (jsonResponse) return json(res, 403, { error: error.message });
         return html(res, 403, messagePage('Access unavailable', 'Your account does not have access to TIGER. Contact the TIGER owner.'));
       }
       if (error instanceof ApiAuthError) {
@@ -245,14 +296,14 @@ export function createHandler({ config, auth, apiAuth, reports, sessions, users,
       const notFound = error.statusCode === 404;
       const authError = req.url?.startsWith('/auth/callback');
       logger.error('Portal request failed', { code: error.code || 'request_failed', status: notFound ? 404 : 500 });
-      if (req.url?.startsWith('/api/')) return json(res, notFound ? 404 : 503, { error: notFound ? 'not_found' : 'temporarily_unavailable' });
+      if (jsonResponse) return json(res, notFound ? 404 : 503, { error: notFound ? 'not_found' : 'temporarily_unavailable' });
       const loginError = new URL(req.url, config.origin).pathname === '/auth/login';
       const retryTarget = loginError
         ? `/auth/login?returnTo=${encodeURIComponent(safeReturnTo(new URL(req.url, config.origin).searchParams.get('returnTo')))}`
         : '/auth/login';
-      const retry = target => `<a class="button" href="${escapeHtml(target)}">Try again</a>`;
+      const retry = href => ({ href, label: 'Try again' });
       const failure = notFound ? {
-        status: 404, title: 'Report not found', action: '<a class="button" href="/">Browse projects</a>', label: '404 · Report unavailable',
+        status: 404, title: 'Report not found', action: { href: '/', label: 'Browse projects' }, label: '404 · Report unavailable',
         message: 'This report may have moved or is no longer available. Browse your projects to find another meeting.',
       } : loginError ? {
         status: 503, title: 'Unable to sign in', action: retry(retryTarget), label: '503 · Service unavailable',

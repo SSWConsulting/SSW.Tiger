@@ -10,6 +10,8 @@ function decodeName(value, fallback) {
 
 // Hide random identifiers after timestamps; retain readable legacy meeting names as titles.
 function suffixLabel(suffix = '') {
+  // Upload timestamps use the submission time, so show only the meeting date.
+  if (/^\d{6}-[a-f0-9]{8}$/.test(suffix)) return 'Meeting';
   const time = /^(\d{2})(\d{2})(\d{2})?(?:-|$)/.exec(suffix);
   if (time && Number(time[1]) < 24 && Number(time[2]) < 60 && (!time[3] || Number(time[3]) < 60)) {
     return `Meeting · ${time[1]}:${time[2]}`;

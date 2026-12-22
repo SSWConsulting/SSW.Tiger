@@ -52,7 +52,7 @@ async function restartFromRun(message, tamper = (query) => query) {
   return { env, response };
 }
 
-describe("RestartProcessing", () => {
+describe("Transcript queue and restart", () => {
   beforeEach(() => {
     process.env.SUBSCRIPTION_ID = "sub";
     process.env.CONTAINER_APP_JOB_RESOURCE_GROUP = "rg";
@@ -94,5 +94,32 @@ describe("RestartProcessing", () => {
     assert.ok(!env.some((e) => e.name === "MEETING_SUBJECT_OVERRIDE"));
     assert.equal(response.status, 202);
     assert.ok(!("subject" in queued[0]));
+  });
+
+  it("starts a valid Portal upload once and rejects public publication or a different Blob account", async () => {
+    const storageAccount = "satigertest";
+    const requestId = "471713cc-903d-46c5-acdb-cef1d3f2971d";
+    const fileName = "2026-12-16-110000-a1b2c3d4.vtt";
+    const message = {
+      schemaVersion: 2, requestId, sourceType: "uploadedTranscript",
+      project: { slug: "demo", displayName: "Demo" },
+      source: { storageAccount, containerName: "transcript-submissions", fileName,
+        blobName: `submissions/${requestId}/${fileName}` },
+    };
+    process.env.TRANSCRIPT_STORAGE_ACCOUNT = storageAccount;
+    process.env.DASHBOARD_CONTAINER = "$web";
+    const queuedJobs = startedJobs.length;
+    const processMessage = (data) => handlers.ProcessTranscriptQueue(JSON.stringify(data), context);
+    await assert.rejects(processMessage(message), /private dashboard container/);
+    process.env.DASHBOARD_CONTAINER = "reports";
+    await assert.rejects(processMessage({ ...message, source: { ...message.source, storageAccount: "other" } }), /Invalid/);
+    await processMessage(message);
+    await processMessage(message);
+    assert.equal(startedJobs.length, queuedJobs + 1);
+    const job = Object.fromEntries(startedJobs.at(-1).map(({ name, value }) => [name, value]));
+    assert.equal(job.UPLOAD_FILENAME, fileName);
+    assert.equal(job.DASHBOARD_CONTAINER, "reports");
+    assert.equal(job.RESTART_URL, "");
+    assert.equal(job.GRAPH_MEETING_ID, undefined);
   });
 });

@@ -2,7 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { CosmosClient } from '@azure/cosmos';
 import { DefaultAzureCredential, ManagedIdentityCredential } from '@azure/identity';
+import { SecretClient } from '@azure/keyvault-secrets';
 import { UserStore } from './users.js';
+import { createTranscriptUploads } from './transcriptUploads.js';
+import { SubmissionStore } from './submissionStore.js';
+import { createSubmissionPasswordReader } from './submissionPasswords.js';
 import { meetingStats, projectsFromBlobs } from './projects.js';
 
 export function createStorage(config) {
@@ -11,11 +15,26 @@ export function createStorage(config) {
     : new DefaultAzureCredential();
   const service = new BlobServiceClient(`https://${config.account}.blob.core.windows.net`, credential);
   const database = new CosmosClient({ endpoint: config.cosmosEndpoint, aadCredentials: credential }).database(config.cosmosDatabase);
+  const meetingSecurity = database.container(config.meetingSecurityContainer);
+  const readSubmissionPassword = config.keyVaultUrl && createSubmissionPasswordReader(
+    meetingSecurity, new SecretClient(config.keyVaultUrl, credential),
+  );
+  const reports = service.getContainerClient(config.container);
+  const transcripts = config.transcriptStorageAccount && new BlobServiceClient(
+    `https://${config.transcriptStorageAccount}.blob.core.windows.net`, credential,
+  ).getContainerClient('transcript-submissions');
+  const submissions = new SubmissionStore(database.container('submissions'), undefined, { reports, transcripts, meetingSecurity });
   return {
     meetings: database.container(config.meetingContainer),
-    reports: service.getContainerClient(config.container),
+    meetingSecurity,
+    reports,
     sessions: new SessionStore(service.getContainerClient(config.sessionContainer)),
     users: new UserStore(database.container(config.userContainer), config.issuer),
+    submissions,
+    readSubmissionPassword,
+    transcriptUploads: config.transcriptStorageAccount && createTranscriptUploads(config.transcriptStorageAccount, credential, {
+      container: transcripts, submissions, findProject: async slug => (await listProjects(reports, slug))[0],
+    }),
   };
 }
 
@@ -83,19 +102,37 @@ export class SessionStore {
 }
 
 // One flat listing covers every project index and meeting report without reading report bodies.
-export async function listProjects(container, project, meetings) {
+export async function listProjects(container, project, meetings, { meetingSecurity, onSecurityError = () => {} } = {}) {
   const blobs = [];
   for await (const blob of container.listBlobsFlat({ includeMetadata: true, ...(project ? { prefix: `${project}/` } : {}) })) blobs.push(blob);
   const projects = projectsFromBlobs(blobs);
-  if (!meetings || !projects.length) return projects;
+  if (!projects.length || (!meetings && !meetingSecurity)) return projects;
+  const projectFilter = project ? ' AND c.projectName = @project' : '';
+  const projectParameters = project ? [{ name: '@project', value: project }] : [];
+  const key = (projectName, meetingId) => JSON.stringify([projectName, meetingId]);
+
   // Query card summaries only; published blobs remain the source of truth for the report list.
-  const { resources } = await meetings.items.query({
-    query: 'SELECT c.projectName, c.meetingId, c.metadata FROM c WHERE c.type = @type' + (project ? ' AND c.projectName = @project' : ''),
-    parameters: [{ name: '@type', value: 'meeting' }, ...(project ? [{ name: '@project', value: project }] : [])],
-  }).fetchAll();
-  const summaries = new Map(resources.map(item => [JSON.stringify([item.projectName, item.meetingId]), item.metadata]));
+  const [summaryResult, securityResult] = await Promise.all([
+    meetings?.items.query({
+      query: 'SELECT c.projectName, c.meetingId, c.metadata FROM c WHERE c.type = @type' + projectFilter,
+      parameters: [{ name: '@type', value: 'meeting' }, ...projectParameters],
+    }).fetchAll(),
+    meetingSecurity && Promise.resolve().then(() => meetingSecurity.items.query({
+      query: 'SELECT c.projectName, c.meetingId FROM c WHERE c.type = @type AND c.passwordEnabled = true' + projectFilter,
+      parameters: [{ name: '@type', value: 'meetingSecurity' }, ...projectParameters],
+    }).fetchAll()).catch(() => {
+      // A missing password indicator must not prevent opening published reports.
+      onSecurityError();
+      return null;
+    }),
+  ]);
+
+  const summaries = new Map(summaryResult?.resources.map(item => [key(item.projectName, item.meetingId), item.metadata]));
+  const protectedReports = new Set(securityResult?.resources.map(item => key(item.projectName, item.meetingId)));
   for (const item of projects) for (const meeting of item.meetings) {
-    meeting.stats = meetingStats(summaries.get(JSON.stringify([item.project, meeting.id])));
+    const reportKey = key(item.project, meeting.id);
+    if (summaryResult) meeting.stats = meetingStats(summaries.get(reportKey));
+    if (securityResult) meeting.passwordProtected = protectedReports.has(reportKey);
   }
   return projects;
 }

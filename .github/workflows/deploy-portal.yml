@@ -58,12 +58,15 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             azure-function/package-lock.json
             portal/package-lock.json
 
       - name: Install application dependencies
         id: install
         run: |
+          # Portal upload tests also load the processor, which resolves its packages from the root.
+          npm ci
           npm ci --prefix azure-function
           npm ci --prefix portal
 
@@ -71,6 +74,7 @@ jobs:
         id: tests
         run: |
           node --test azure-function/src/functions/*.test.js
+          node --test processor/updateSubmissionStatus.test.js
           npm test --prefix portal
           node --test scripts/portal-release.test.mjs
 
@@ -109,13 +113,13 @@ jobs:
             --query '{name:name,identity:identity,serverFarmId:properties.serverFarmId}' -o json > "$dir/portal-app.json"
           az webapp config show "${portal_scope[@]}" -o json > "$dir/portal-runtime.json"
           az webapp config appsettings list "${portal_scope[@]}" -o json > "$dir/portal-settings.json"
-          node scripts/portal-release.mjs preflight "$dir"
-
           az functionapp config appsettings list "${scope[@]}" --name "$FUNCTION_APP_NAME" \
-            --query "[?name=='SUBSCRIPTION_ID' || name=='CONTAINER_APP_JOB_NAME' || name=='CONTAINER_APP_JOB_RESOURCE_GROUP']" \
+            --query "[?name=='SUBSCRIPTION_ID' || name=='CONTAINER_APP_JOB_NAME' || name=='CONTAINER_APP_JOB_RESOURCE_GROUP' || name=='TRANSCRIPT_STORAGE_ACCOUNT' || name=='AzureWebJobsStorage' || name=='AzureWebJobsStorage__accountName' || name=='AzureWebJobsStorage__queueServiceUri' || name=='AZURE_CLIENT_ID' || name=='DASHBOARD_STORAGE_ACCOUNT' || name=='DASHBOARD_CONTAINER' || name=='COSMOS_ENDPOINT']" \
             -o json > "$dir/function-settings.json"
           az containerapp job show "${scope[@]}" --name "$JOB_NAME" \
-            --query 'properties.template.containers[].name' -o json > "$dir/job-containers.json"
+            --query '{containers:properties.template.containers[].name,identity:identity.userAssignedIdentities}' -o json > "$dir/job.json"
+          az cosmosdb sql container show "${scope[@]}" --account-name "cosmos-tiger-$TARGET" \
+            --database-name tiger --name submissions --query 'resource.partitionKey.paths' -o json > "$dir/submissions-partition.json"
           node - "$dir" <<'NODE'
           const assert = require('node:assert/strict');
           const { readFileSync } = require('node:fs');
@@ -130,8 +134,10 @@ jobs:
           for (const [name, value] of Object.entries(expected)) {
             assert.ok(functionSettings[name]?.toLowerCase() === value.toLowerCase(), 'Function setting mismatch: ' + name);
           }
-          assert.ok(read('job-containers').includes('tiger-processor'), 'Container Job is missing tiger-processor');
+          assert.ok(read('job').containers.includes('tiger-processor'), 'Container Job is missing tiger-processor');
+          assert.deepEqual(read('submissions-partition'), ['/projectName'], 'Unexpected Cosmos submissions partition key');
           NODE
+          node scripts/portal-release.mjs preflight "$dir"
 
       - name: Package Portal source
         id: package_portal

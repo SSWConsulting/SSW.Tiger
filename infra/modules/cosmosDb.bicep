@@ -102,6 +102,17 @@ resource meetingSecurityContainer 'Microsoft.DocumentDB/databaseAccounts/sqlData
   }
 }
 
+resource submissionsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
+  parent: database
+  name: 'submissions'
+  properties: {
+    resource: {
+      id: 'submissions'
+      partitionKey: { paths: ['/projectName'], kind: 'Hash' }
+    }
+  }
+}
+
 // Grant managed identity "Cosmos DB Built-in Data Contributor" role
 // This allows read/write without using account keys
 resource cosmosRoleAssignment 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-11-15' = {

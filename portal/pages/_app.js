@@ -1,5 +1,5 @@
 import { createElement } from 'react';
-import '../public/portal.css';
+import '../dist/portal.css';
 
 export default function App({ Component, pageProps }) {
   return createElement(Component, pageProps);

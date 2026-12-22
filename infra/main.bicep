@@ -55,6 +55,9 @@ param deployLogicApp bool = false
 @description('Manage the Key Vault Secrets User assignment. Requires Owner or User Access Administrator.')
 param manageKeyVaultRoleAssignment bool = false
 
+@description('Manage the existing identity’s transcript upload Blob and Queue roles. Requires role assignment permissions.')
+param manageTranscriptUploadRoles bool = false
+
 
 var containerImage = 'ghcr.io/${githubOrg}/tiger-processor:${imageTag}'
 
@@ -97,6 +100,8 @@ module storage 'modules/storage.bicep' = {
     project: project
     environment: environment
     costCategoryTag: costCategoryTag
+    managedIdentityPrincipalId: id.outputs.principalId
+    manageTranscriptUploadRoles: manageTranscriptUploadRoles
     location: location
   }
 }

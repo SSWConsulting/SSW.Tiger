@@ -1,19 +1,16 @@
 import { createElement as h, Fragment } from 'react';
+import { CircleAlert, Folder, FolderLock, LockKeyhole, LogOut } from 'lucide-react';
+import { Avatar, AvatarFallback } from '../dist/ui/avatar.js';
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList } from '../dist/ui/breadcrumb.js';
+import { PortalBadge, PortalButton, PortalCard, PortalEmpty, PortalEmptyMedia } from './portalUi.js';
 
 const projectHref = project => `/${encodeURIComponent(project)}/`;
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 export const RECENT_MEETINGS = 3;
 
-const ICONS = {
-  folder: { strokeWidth: 1.5, paths: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z', 'M3 11h18'] },
-  logout: { strokeWidth: 1.75, paths: ['M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3', 'M10 17l-5-5 5-5', 'M5 12h11'] },
-  alert: { strokeWidth: 1.75, circle: true, paths: ['M12 8v4.5', 'M12 16h.01'] },
-};
-
-function Icon({ kind = 'folder' }) {
-  const { strokeWidth, circle, paths } = ICONS[kind];
-  return h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-    circle && h('circle', { cx: 12, cy: 12, r: 9 }), ...paths.map(d => h('path', { key: d, d })));
+export function PortalBreadcrumb() {
+  return h(Breadcrumb, { className: 'breadcrumb', 'aria-label': 'Breadcrumb' },
+    h(BreadcrumbList, { className: 'm-0 list-none gap-2 p-0 text-[inherit] sm:gap-2' }, h(BreadcrumbItem, null, h(BreadcrumbLink, { href: '/' }, '← All projects'))));
 }
 
 export function PortalLayout({ user, children }) {
@@ -23,9 +20,10 @@ export function PortalLayout({ user, children }) {
     h('header', { className: 'portal-header' }, h('div', { className: 'header-inner' },
       h('a', { className: 'brand', href: '/' }, h('img', { className: 'brand-logo', src: '/assets/images/app-icon.svg', alt: 'SSW TIGER', width: 152, height: 36 })),
       user && h('div', { className: 'account' },
-        h('span', { className: 'avatar', 'aria-hidden': true }, initials),
+        h(Avatar, { className: 'size-[30px]', 'aria-hidden': true }, h(AvatarFallback, { className: 'text-xs font-semibold text-secondary-foreground' }, initials)),
         h('span', { className: 'account-name' }, name),
-        h('a', { className: 'sign-out', href: '/auth/logout', 'aria-label': 'Log out' }, h(Icon, { kind: 'logout' }), h('span', null, 'Log out'))))),
+        h(PortalButton, { asChild: true, variant: 'ghost', size: 'sm', className: 'sign-out' },
+          h('a', { href: '/auth/logout', 'aria-label': 'Log out' }, h(LogOut, { 'aria-hidden': true }), h('span', null, 'Log out')))))),
     h('main', null, children));
 }
 
@@ -35,40 +33,53 @@ function MeetingRow({ project, meeting, home = false }) {
   const tooltip = [meeting.title, home && stats.people !== undefined ? `${stats.people} people` : ''].filter(Boolean).join(' · ');
   const chips = [['minutes', 'min'], ['people', 'people'], ['actionItems', 'action items']]
     .filter(([key]) => stats[key] !== undefined)
-    .map(([key, unit]) => h('span', { className: 'meeting-chip', key }, `${stats[key]} ${unit}`));
-  return h('li', null, h('a', { className: 'meeting', href: `${projectHref(project)}${encodeURIComponent(meeting.id)}/`, ...(home ? { title: tooltip } : {}) },
+    .map(([key, unit]) => h(PortalBadge, { className: 'meeting-chip', key }, `${stats[key]} ${unit}`));
+  const link = h('a', { className: 'meeting', href: `${projectHref(project)}${encodeURIComponent(meeting.id)}/`, ...(home ? { title: tooltip } : {}) },
     home && (meeting.date
       ? h('span', { className: 'date-tile', 'aria-hidden': true }, h('span', { className: 'date-month' }, meeting.month), h('span', { className: 'date-day' }, meeting.day))
-      : h('span', { className: 'date-tile date-tile-blank', 'aria-hidden': true }, h(Icon))),
-    h('span', { className: 'meeting-details' }, h('strong', { title: tooltip }, meeting.title), when && h('span', { className: 'meeting-when' }, when)),
-    !home && h('span', { className: 'meeting-metadata' }, ...chips, h('span', { className: 'arrow', 'aria-hidden': true }, '›'))));
+      : h('span', { className: 'date-tile date-tile-blank', 'aria-hidden': true }, h(Folder, { 'aria-hidden': true }))),
+    h('span', { className: 'meeting-details' },
+      h('span', { className: 'meeting-title' }, h('strong', { title: tooltip }, meeting.title),
+        meeting.passwordProtected && h('span', { className: 'meeting-protection', role: 'img',
+          'aria-label': 'Password-protected report', title: 'Password-protected report' }, h(LockKeyhole, { 'aria-hidden': true }))),
+      when && h('span', { className: 'meeting-when' }, when)),
+    !home && h('span', { className: 'meeting-metadata' }, ...chips, h('span', { className: 'arrow', 'aria-hidden': true }, '›')));
+  return h('li', null, home ? link : h(PortalCard, { className: 'meeting-card' }, link));
 }
 
 function ProjectCard({ project, index }) {
-  return h('article', { className: 'project-card', 'aria-labelledby': `project-${index}` },
+  const hasProtectedReports = project.meetings.some(meeting => meeting.passwordProtected);
+  return h('article', { 'aria-labelledby': `project-${index}` },
+    h(PortalCard, { className: 'project-card' },
     h('header', { className: 'project-card-header' },
-      h('span', { className: 'project-icon' }, h(Icon)),
+      hasProtectedReports
+        ? h('span', { className: 'project-icon', role: 'img',
+          'aria-label': 'Contains password-protected reports', title: 'Contains password-protected reports' }, h(FolderLock, { 'aria-hidden': true }))
+        : h('span', { className: 'project-icon' }, h(Folder, { 'aria-hidden': true })),
       h('div', { className: 'project-details' },
         h('h2', { id: `project-${index}` }, h('a', { href: projectHref(project.project) }, project.displayName)),
         h('p', { className: 'project-meta' }, plural(project.meetings.length, 'meeting'),
           project.meetings.length > RECENT_MEETINGS && h(Fragment, null, ' · ', h('a', { className: 'view-all', href: projectHref(project.project) }, 'View all ', h('span', { 'aria-hidden': true }, '→')))))),
-    h('ul', { className: 'meetings' }, ...project.meetings.slice(0, RECENT_MEETINGS).map(meeting => h(MeetingRow, { key: meeting.id, project: project.project, meeting, home: true }))));
+    h('ul', { className: 'meetings' }, ...project.meetings.slice(0, RECENT_MEETINGS).map(meeting => h(MeetingRow, { key: meeting.id, project: project.project, meeting, home: true })))));
 }
 
-export function ProjectsPage({ projects, user }) {
+export function ProjectsPage({ projects, user, uploadEnabled, submissionsEnabled }) {
   return h(PortalLayout, { user },
-    h('div', { className: 'heading' }, h('div', null,
-      h('div', { className: 'title-row' }, h('h1', null, 'All projects'), projects.length > 0 && h('span', { className: 'count' }, projects.length)),
-      projects.length > 0 && h('p', null, 'The latest meeting reports from each project.'))),
+    h('div', { className: 'heading projects-heading' }, h('div', null,
+      h('div', { className: 'title-row' }, h('h1', null, 'All projects'), projects.length > 0 && h(PortalBadge, { className: 'count' }, projects.length)),
+      projects.length > 0 && h('p', null, 'The latest meeting reports from each project.')),
+    h('div', { className: 'portal-actions' },
+      submissionsEnabled && h(PortalButton, { asChild: true, variant: 'outline' }, h('a', { href: '/submissions' }, 'My uploads')),
+      uploadEnabled && h(PortalButton, { asChild: true }, h('a', { href: '/upload-transcript' }, 'Generate report')))),
     projects.length > 0
       ? h('section', { 'aria-label': 'Projects', className: 'project-grid' }, ...projects.map((project, index) => h(ProjectCard, { key: project.project, project, index })))
-      : h('section', { 'aria-label': 'Projects', className: 'empty' }, h('span', { className: 'empty-icon' }, h(Icon)),
+      : h(PortalEmpty, { role: 'region', 'aria-label': 'Projects', className: 'empty' }, h(PortalEmptyMedia, null, h(Folder, { 'aria-hidden': true })),
         h('h2', null, 'No meeting reports yet'), h('p', null, 'When TIGER publishes a meeting report, its project shows up here with the latest meetings.')));
 }
 
 export function ProjectPage({ project, user }) {
   return h(PortalLayout, { user }, h('div', { className: 'project-page' },
-    h('nav', { className: 'breadcrumb', 'aria-label': 'Breadcrumb' }, h('a', { href: '/' }, '← All projects')),
+    h(PortalBreadcrumb),
     h('div', { className: 'heading project-heading' },
       h('div', { className: 'project-title' }, h('span', { className: 'brand-squares', 'aria-hidden': true }, ...[0, 1, 2, 3].map(key => h('i', { key }))),
         h('div', null, h('h1', null, project.displayName), h('p', null, 'Meeting Dashboards'))),
@@ -77,12 +88,11 @@ export function ProjectPage({ project, user }) {
     h('footer', { className: 'project-footer' }, 'Generated by SSW Tiger')));
 }
 
-// Actions are trusted server-side markup (e.g. sign-in buttons), never request data.
 export function MessagePage({ title, message, action, status }) {
-  return h(PortalLayout, null, h('section', { className: 'message', 'aria-labelledby': 'message-title' },
-    h('span', { className: 'empty-icon' }, h(Icon, { kind: 'alert' })),
+  return h(PortalLayout, null, h(PortalCard, { role: 'region', className: 'message', 'aria-labelledby': 'message-title' },
+    h(PortalEmptyMedia, null, h(CircleAlert, { 'aria-hidden': true })),
     h('h1', { id: 'message-title' }, title),
     h('p', { className: 'message-description' }, message),
-    action && h('div', { className: 'message-actions', dangerouslySetInnerHTML: { __html: action } }),
+    action && h('div', { className: 'message-actions' }, h(PortalButton, { asChild: true }, h('a', { href: action.href }, action.label))),
     status && h('p', { className: 'message-status' }, status)));
 }
