@@ -57,10 +57,13 @@ function buildJobEnv({
     { name: "KEY_VAULT_URL", value: env.KEY_VAULT_URL || "" },
     // Secrets from job configuration (defined in containerApp.bicep)
     { name: "CLAUDE_CODE_OAUTH_TOKEN", secretRef: "anthropic-oauth-token" },
-    { name: "GRAPH_CLIENT_ID", secretRef: "graph-client-id" },
-    { name: "GRAPH_CLIENT_SECRET", secretRef: "graph-client-secret" },
-    { name: "GRAPH_TENANT_ID", secretRef: "graph-tenant-id" },
-    { name: "LOGIC_APP_URL", secretRef: "logic-app-url" },
+    // Only Teams jobs download transcripts through Graph and send Logic App notifications.
+    ...(!upload ? [
+      { name: "GRAPH_CLIENT_ID", secretRef: "graph-client-id" },
+      { name: "GRAPH_CLIENT_SECRET", secretRef: "graph-client-secret" },
+      { name: "GRAPH_TENANT_ID", secretRef: "graph-tenant-id" },
+      { name: "LOGIC_APP_URL", secretRef: "logic-app-url" },
+    ] : []),
     // Cosmos DB for meeting metadata persistence
     { name: "COSMOS_ENDPOINT", value: env.COSMOS_ENDPOINT || "" },
     { name: "COSMOS_PROJECT_POLICIES_CONTAINER", value: env.COSMOS_PROJECT_POLICIES_CONTAINER || "projectPolicies" },
